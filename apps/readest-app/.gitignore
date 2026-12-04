@@ -81,7 +81,10 @@ docs/superpowers
 
 .context/
 .claude/settings.local.json
-.claude/skills
+.claude/skills/*
+!.claude/skills/release-qa/
+.claude/skills/release-qa/*
+!.claude/skills/release-qa/qa.example.json
 .claude/plans
 # Agent memories holding operational data (costs, logs, infra details) stay local
 .claude/memory/private-*.md
