@@ -54,6 +54,13 @@ let captureBroken = false;
 const isPanningFixedLayout = (viewSettings: ViewSettings) =>
   viewSettings.zoomLevel > 100 || viewSettings.zoomMode !== 'fit-page';
 
+// An Auto Scroll session turns the pages itself, without animation (#7575):
+// a curl, flip or slide would play over its wipe.
+const isAutoScrolling = (view: FoliateView) =>
+  Object.values(useReaderStore.getState().viewStates).some(
+    (state) => state?.view === view && state.autoScrollEnabled,
+  );
+
 const canCaptureTurn = (viewSettings: ViewSettings) =>
   isTauriAppPlatform() &&
   !captureBroken &&
@@ -101,7 +108,8 @@ export const getCapturedTurnStyle = (
  * (the touch interceptor scrubs the turn instead of the paginator's
  * finger-tracked View Transition). Outside the captured mobile path, layered
  * `turn-style` values are withheld from engines without full View Transitions
- * support — iOS 18 WebKit crashes on them — leaving those on push.
+ * support — iOS 18 WebKit crashes on them — leaving those on push. An Auto
+ * Scroll session has no turn style, and a swipe turns no page in its wipe.
  */
 export const applyPageTurnAttributes = (
   view: FoliateView,
@@ -109,14 +117,23 @@ export const applyPageTurnAttributes = (
   isFixedLayout: boolean,
   prepareNativeSlide = getInitializedAppService()?.isMobileApp === true,
 ) => {
-  const captured = getCapturedTurnStyle(viewSettings, isFixedLayout, prepareNativeSlide);
-  const style = viewSettings.pageTurnStyle === 'flip' ? 'curl' : viewSettings.pageTurnStyle;
+  const animated = !isAutoScrolling(view);
+  const captured = animated
+    ? getCapturedTurnStyle(viewSettings, isFixedLayout, prepareNativeSlide)
+    : null;
+  const style = !animated
+    ? null
+    : viewSettings.pageTurnStyle === 'flip'
+      ? 'curl'
+      : viewSettings.pageTurnStyle;
   if (style && style !== 'push' && !captured && detectViewTransitionGroup()) {
     view.renderer.setAttribute('turn-style', style);
   } else {
     view.renderer.removeAttribute('turn-style');
   }
-  if (viewSettings.disableSwipe || captured) {
+  // A page wipe's swipes don't turn pages: its page copy takes most of them.
+  const wiping = !animated && !viewSettings.scrolled;
+  if (viewSettings.disableSwipe || captured || wiping) {
     view.renderer.setAttribute('no-swipe', '');
   } else {
     view.renderer.removeAttribute('no-swipe');
@@ -411,8 +428,9 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
       // Apple Books), so the capture spans the full cell, not just the
       // text content box.
       getContentRect: () =>
-        // Buffered EPUB sheets exclude app chrome: page counters and controls
-        // stay live, rather than caching the current page's counter on a neighbour.
+        // Buffered EPUB sheets take the renderer box. The running header and
+        // footer paint inside it, so while a neighbour is captured they show
+        // that page (the page preview in FoliateViewer, #8068).
         bufferedPagesEnabled()
           ? view.renderer.getBoundingClientRect()
           : (document.getElementById(`gridcell-${bookKey}`)?.getBoundingClientRect() ?? null),
@@ -462,6 +480,10 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
       // controller rechecks this gate before mounting or navigating so those
       // pixels can never be replayed by a later turn.
       isCaptureAllowed: () => !isCapturedSurfaceBlockedByOverlay(),
+      isPreviewAllowed: () => {
+        const state = useReaderStore.getState().viewStates[bookKey];
+        return !state?.ttsEnabled && !state?.autoScrollEnabled;
+      },
       onCovered: async (_style, surfaceAlreadyPainted) => {
         // A warm low-alpha surface has already survived a compositor paint.
         // Cold surfaces retain the conservative wait before touching live UI.
@@ -585,6 +607,7 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
     let preparePaintRaf = 0;
     let prepareNotBefore = 0;
     let cleanedUp = false;
+    let fontsSettledUnderTouch = false;
     const cancelPreparedCaptureSchedule = () => {
       if (prepareTimer !== null) clearTimeout(prepareTimer);
       if (prepareRaf) cancelAnimationFrame(prepareRaf);
@@ -609,6 +632,10 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
           if (cleanedUp || document.hidden) return;
           const currentViewState = useReaderStore.getState().viewStates[bookKey];
           if (!currentViewState?.inited || currentViewState.ttsEnabled) return;
+          // An Auto Scroll page wipe turns the pages itself (#7575). A warm-up
+          // parks the live view on a neighbouring page under a native cover,
+          // which flashed a stale page in the middle of the wipe.
+          if (currentViewState.autoScrollEnabled) return;
           // The observer below schedules a fresh post-paint surface after the
           // last covering dialog or popup has left the composited page.
           if (isPreparedSurfaceBlockedByOverlay()) return;
@@ -621,6 +648,11 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
           if (isLayeredTurnTouchActive(bookKey)) {
             schedulePreparedCapture(PREPARED_CAPTURE_DELAY_MS);
             return;
+          }
+          if (fontsSettledUnderTouch) {
+            fontsSettledUnderTouch = false;
+            invalidatePagePixels();
+            controller.invalidatePreparedCapture();
           }
           const appService = getInitializedAppService();
           if (!appService?.isMobileApp && !appService?.isMacOSApp) return;
@@ -700,9 +732,34 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
       controller.refreshCurrentPage();
       schedulePreparedCapture();
     });
-    const observeOverlays = () => {
+    // An embedded font can change the page's pixels without changing its key,
+    // capture rectangle, or current location. Drop the old sheet on settlement.
+    // Under a finger that would take the surface its turn is about to use and
+    // swallow the swipe, so the first capture after the touch drops it instead.
+    // `loadingdone` also fires when a font fails to load.
+    const fontObservers = new Map<FontFaceSet, AbortController>();
+    const handleBookFontsSettled = () => {
+      if (isLayeredTurnTouchActive(bookKey)) {
+        fontsSettledUnderTouch = true;
+        return;
+      }
+      invalidatePagePixels();
+      invalidateAndSchedulePreparedCapture();
+    };
+    const observeRenderedSurfaces = () => {
       let drawn = false;
+      const renderedFonts = new Set<FontFaceSet>();
       for (const { doc, overlayer } of view.renderer.getContents()) {
+        if (doc?.fonts) {
+          const fonts = doc.fonts;
+          renderedFonts.add(fonts);
+          if (!fontObservers.has(fonts)) {
+            const observer = new AbortController();
+            const { signal } = observer;
+            fonts.addEventListener('loadingdone', handleBookFontsSettled, { signal });
+            fontObservers.set(fonts, observer);
+          }
+        }
         if (controller instanceof NativePageTurn && doc?.body && !canvasDocs.has(doc)) {
           canvasDocs.add(doc);
           canvasObserver.observe(doc.body, { childList: true, subtree: true });
@@ -713,6 +770,11 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
         overlayObserver.observe(overlay, { childList: true });
         drawn ||= overlay.querySelector(':scope > :not(defs)') !== null;
       }
+      for (const [fonts, observer] of fontObservers) {
+        if (renderedFonts.has(fonts)) continue;
+        observer.abort();
+        fontObservers.delete(fonts);
+      }
       return drawn;
     };
 
@@ -720,10 +782,10 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
     // Coalesce the renderer's noisy lifecycle into one post-paint capture and
     // discard any result whose generation changed while native work ran.
     const handleCapturedSurfaceChange = (event: Event) => {
-      if (observeOverlays() || event.type !== 'relocate') invalidatePagePixels();
+      if (observeRenderedSurfaces() || event.type !== 'relocate') invalidatePagePixels();
       invalidateAndSchedulePreparedCapture();
     };
-    observeOverlays();
+    observeRenderedSurfaces();
     view.addEventListener('relocate', handleCapturedSurfaceChange);
     view.addEventListener('show-annotation', handleCapturedSurfaceChange);
     view.renderer.addEventListener('stabilized', handleCapturedSurfaceChange);
@@ -839,8 +901,9 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
     const capturedTurn = async (forward: boolean, distance?: number) => {
       const viewSettings = getViewSettings(bookKey);
       const boundary = forward ? view.renderer.atEnd : view.renderer.atStart;
+      const autoScrolling = useReaderStore.getState().viewStates[bookKey]?.autoScrollEnabled;
       const style =
-        viewSettings && distance === undefined && !boundary
+        viewSettings && distance === undefined && !boundary && !autoScrolling
           ? getCapturedTurnStyle(viewSettings, isFixedLayout())
           : null;
       if (!viewSettings || !style || isCapturedSurfaceBlockedByOverlay()) {
@@ -961,6 +1024,7 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
       resizeObserver?.disconnect();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       view.removeEventListener('relocate', handleCapturedSurfaceChange);
+      for (const observer of fontObservers.values()) observer.abort();
       overlayObserver.disconnect();
       canvasObserver.disconnect();
       view.removeEventListener('show-annotation', handleCapturedSurfaceChange);
@@ -1039,6 +1103,9 @@ export const useCapturedTurn = (bookKey: string, viewRef: React.RefObject<Foliat
       const currentView = viewRef.current;
       const controller = controllerRef.current;
       if (!currentView || !controller) return false;
+      // A touch in an Auto Scroll session takes no capture: its native cover
+      // showed a stale page over the wipe.
+      if (useReaderStore.getState().viewStates[bookKey]?.autoScrollEnabled) return false;
 
       if (detail.phase === 'start') {
         cancelPreparedCaptureScheduleRef.current?.();

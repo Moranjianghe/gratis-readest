@@ -12,6 +12,8 @@ import {
 } from 'react';
 import { isAuthRetryableFetchError, User } from '@supabase/supabase-js';
 import { supabase } from '@/utils/supabase';
+import { claimGiftCards } from '@/libs/payment/gift/client';
+import { fetchSyncDevices, hasDeviceLimit } from '@/libs/syncDevices';
 import posthog from 'posthog-js';
 import { APP_TELEMETRY_ENABLED } from '@/config/appConfig';
 
@@ -42,28 +44,80 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   });
   const [authReady, setAuthReady] = useState(false);
   const signingOut = useRef(false);
+  const cancelCheck = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    const syncSession = (
-      session: { access_token: string; refresh_token: string; user: User } | null,
-    ) => {
+    type Session = { access_token: string; refresh_token: string; user: User };
+    // The SDK's latest report, so a device check that answers late can't
+    // publish a session that has changed or ended since.
+    let latestSession: Session | null = null;
+    let pendingCheck: Promise<void> | null = null;
+    let active = true;
+    const markReady = async () => {
+      while (pendingCheck) await pendingCheck;
+      if (active) setAuthReady(true);
+    };
+    const publishSession = ({ access_token, refresh_token, user }: Session) => {
+      console.log('Syncing session');
+      localStorage.setItem('token', access_token);
+      localStorage.setItem('refresh_token', refresh_token);
+      localStorage.setItem('user', JSON.stringify(user));
+      if (APP_TELEMETRY_ENABLED) posthog.identify(user.id);
+      setToken(access_token);
+      setUser(user);
+    };
+    const syncSession = (session: Session | null) => {
       if (session && signingOut.current) return;
-      if (session) {
-        console.log('Syncing session');
-        const { access_token, refresh_token, user } = session;
-        localStorage.setItem('token', access_token);
-        localStorage.setItem('refresh_token', refresh_token);
-        localStorage.setItem('user', JSON.stringify(user));
-        if (APP_TELEMETRY_ENABLED) posthog.identify(user.id);
-        setToken(access_token);
-        setUser(user);
-      } else {
+      cancelCheck.current?.();
+      cancelCheck.current = null;
+      latestSession = session;
+      pendingCheck = null;
+      if (!session) {
         localStorage.removeItem('token');
         localStorage.removeItem('refresh_token');
         localStorage.removeItem('user');
         setToken(null);
         setUser(null);
+        return;
       }
+      // A new sign-in on the Free plan waits for the device check. Held at the
+      // device limit, it stays out of the app while the login page lists the
+      // devices, and after a restart too; the login page signs it in once a
+      // device is signed out. Only the server's answer lets it in: a failed
+      // check, such as one the browser aborts on a reload, would let a held
+      // sign-in in for good. The sign-in screens sign in on their own answer,
+      // which still lets a sign-in through when the server can't answer.
+      const storedUser = localStorage.getItem('user');
+      const signedIn = !!storedUser && JSON.parse(storedUser).id === session.user.id;
+      if (signedIn || !hasDeviceLimit(session.access_token)) {
+        publishSession(session);
+        return;
+      }
+      let cancelled = false;
+      const check = fetchSyncDevices(session.access_token).then(
+        ({ blocked }) => {
+          if (
+            active &&
+            !cancelled &&
+            !blocked &&
+            !signingOut.current &&
+            latestSession === session
+          ) {
+            publishSession(session);
+          }
+        },
+        () => {},
+      );
+      const cancellation = new Promise<void>((resolve) => {
+        cancelCheck.current = () => {
+          cancelled = true;
+          resolve();
+        };
+      });
+      const waiting = Promise.race([check, cancellation]).then(() => {
+        if (pendingCheck === waiting) pendingCheck = null;
+      });
+      pendingCheck = waiting;
     };
     const refreshSession = async () => {
       try {
@@ -81,14 +135,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       } catch {
         // Not a rejection of the token either; keep the session.
       } finally {
-        setAuthReady(true);
+        void markReady();
       }
     };
 
     const { data: subscription } = supabase.auth.onAuthStateChange((event, session) => {
       if (session || event !== 'INITIAL_SESSION') {
         syncSession(session);
-        if (event === 'INITIAL_SESSION') setAuthReady(true);
+        if (event === 'INITIAL_SESSION') void markReady();
         return;
       }
       // A null INITIAL_SESSION doesn't mean signed out. When the startup
@@ -109,6 +163,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     refreshSession();
     return () => {
+      active = false;
+      cancelCheck.current?.();
       subscription?.subscription.unsubscribe();
     };
   }, []);
@@ -118,13 +174,30 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   // refs in the deps) is what makes the useMemo below actually memoize the
   // context value — without this, login/logout/refresh would be recreated on
   // every render and the memo would always invalidate.
-  const login = useCallback((newToken: string, newUser: User) => {
-    console.log('Logging in');
-    setToken(newToken);
-    setUser(newUser);
-    localStorage.setItem('token', newToken);
-    localStorage.setItem('user', JSON.stringify(newUser));
+  const refresh = useCallback(async () => {
+    try {
+      const { data, error } = await supabase.auth.refreshSession();
+      return !error && !!data.session;
+    } catch {
+      return false;
+    }
   }, []);
+
+  const login = useCallback(
+    (newToken: string, newUser: User) => {
+      console.log('Logging in');
+      setToken(newToken);
+      setUser(newUser);
+      localStorage.setItem('token', newToken);
+      localStorage.setItem('user', JSON.stringify(newUser));
+      // Gift cards bought for this email reach the account at sign-in; the
+      // refreshed session then carries the gifted plan.
+      claimGiftCards()
+        .then((claimed) => (claimed > 0 ? refresh() : undefined))
+        .catch((error) => console.error('Failed to claim gift cards:', error));
+    },
+    [refresh],
+  );
 
   const logout = useCallback(async () => {
     console.log('Logging out');
@@ -132,6 +205,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // refresh retries for up to 30 s offline), and pages opened meanwhile still
     // saw the user signed in, so the library kept them signed in (#7726).
     signingOut.current = true;
+    cancelCheck.current?.();
+    setAuthReady(true);
     localStorage.removeItem('token');
     localStorage.removeItem('user');
     setToken(null);
@@ -142,15 +217,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     } finally {
       await supabase.auth.signOut({ scope: 'local' });
       signingOut.current = false;
-    }
-  }, []);
-
-  const refresh = useCallback(async () => {
-    try {
-      const { data, error } = await supabase.auth.refreshSession();
-      return !error && !!data.session;
-    } catch {
-      return false;
     }
   }, []);
 

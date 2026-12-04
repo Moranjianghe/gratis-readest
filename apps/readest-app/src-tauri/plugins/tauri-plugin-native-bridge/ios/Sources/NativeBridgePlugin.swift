@@ -269,6 +269,9 @@ class MediaKeyHandler {
   private weak var webView: WKWebView?
   private var registered = false
   private let commandCenter = MPRemoteCommandCenter.shared()
+  // native-tts registers its own targets on this shared center, so keep our
+  // tokens and remove only those on stop.
+  private var targets: [(MPRemoteCommand, Any)] = []
 
   func start(webView: WKWebView) {
     self.webView = webView
@@ -276,22 +279,28 @@ class MediaKeyHandler {
     registered = true
     commandCenter.nextTrackCommand.isEnabled = true
     commandCenter.previousTrackCommand.isEnabled = true
-    commandCenter.nextTrackCommand.addTarget { [weak self] _ in
+    let next = commandCenter.nextTrackCommand.addTarget { [weak self] _ in
       self?.forward("MediaNext")
       return .success
     }
-    commandCenter.previousTrackCommand.addTarget { [weak self] _ in
+    let previous = commandCenter.previousTrackCommand.addTarget { [weak self] _ in
       self?.forward("MediaPrevious")
       return .success
     }
+    targets = [
+      (commandCenter.nextTrackCommand, next),
+      (commandCenter.previousTrackCommand, previous),
+    ]
     logger.log("MediaKeyHandler: started")
   }
 
   func stop() {
     if !registered { return }
     registered = false
-    commandCenter.nextTrackCommand.removeTarget(nil)
-    commandCenter.previousTrackCommand.removeTarget(nil)
+    for (command, token) in targets {
+      command.removeTarget(token)
+    }
+    targets.removeAll()
     logger.log("MediaKeyHandler: stopped")
   }
 
@@ -1049,14 +1058,16 @@ class NativeBridgePlugin: Plugin {
 
   // Suppress a piece of the OS selection UI. target "gesture": the long-press
   // text selection for non-editable content, while instant-highlight owns the
-  // hold (see TextSelectionSuppressor). target "menu" is a no-op here — the
-  // iOS selection menu is suppressed unconditionally by ContextMenuSuppressor,
-  // which probes editability natively at menu-build time.
+  // hold (see TextSelectionSuppressor). target "menu": the edit menu for
+  // non-editable content, which ContextMenuSuppressor keeps off until the app
+  // lifts it for selected app text (#8045).
   @objc public func set_selection_suppressed(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(SetSelectionSuppressedRequestArgs.self)
-    if args.target == "gesture" {
-      DispatchQueue.main.async {
+    DispatchQueue.main.async {
+      if args.target == "gesture" {
         TextSelectionSuppressor.setSuppressed(args.suppressed)
+      } else if args.target == "menu" {
+        ContextMenuSuppressor.suppressed = args.suppressed
       }
     }
     invoke.resolve()

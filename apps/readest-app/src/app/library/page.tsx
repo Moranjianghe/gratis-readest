@@ -13,6 +13,7 @@ import { AppService, DeleteAction } from '@/types/system';
 import {
   buildBookLookupIndex,
   collectKnownSourcePaths,
+  getWatchedFolderExtensions,
   isInHiddenDir,
   normalizeFilePathForIndex,
   selectNewImportableFiles,
@@ -76,7 +77,12 @@ import { useOpenDeviceLink } from '@/hooks/useOpenDeviceLink';
 import { useClipUrlIngress } from '@/hooks/useClipUrlIngress';
 import { useWebBrowserDownloads } from '@/hooks/useWebBrowserDownloads';
 import { useKeyDownActions } from '@/hooks/useKeyDownActions';
-import { SelectedFile, resolveTauriFileName, useFileSelector } from '@/hooks/useFileSelector';
+import {
+  SelectedFile,
+  resolveTauriFileName,
+  toastSkippedBooks,
+  useFileSelector,
+} from '@/hooks/useFileSelector';
 import { lockScreenOrientation, selectDirectory, showFilePicker } from '@/utils/bridge';
 import { useAndroidPickedBooks } from '@/hooks/useAndroidFilePicker';
 import { requestStoragePermission } from '@/utils/permission';
@@ -223,6 +229,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     library: libraryBooks,
     libraryLoaded: libraryLoadedFromDisk,
     isSyncing,
+    isPullingLibrary,
     syncProgress,
     updateBook,
     updateBooks,
@@ -350,21 +357,6 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   // scan (issue #5494).
   const autoImportGrantedFoldersRef = useRef<Set<string>>(new Set());
 
-  const getScrollKey = (group: string) => `library-scroll-${group || 'all'}`;
-
-  const saveScrollPosition = (group: string) => {
-    if (scrollRef.current) {
-      sessionStorage.setItem(getScrollKey(group), scrollRef.current.scrollTop.toString());
-    }
-  };
-
-  const restoreScrollPosition = useCallback((group: string) => {
-    const savedPosition = sessionStorage.getItem(getScrollKey(group));
-    if (savedPosition && scrollRef.current) {
-      scrollRef.current.scrollTop = parseInt(savedPosition, 10);
-    }
-  }, []);
-
   useTheme({ systemUIVisible: true, appThemeColor: 'base-200' });
   useUICSS();
 
@@ -449,7 +441,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     window.history.replaceState(null, '', cleanHref);
   }, [searchParams]);
 
-  // Unified navigation function that handles scroll position and direction.
+  // Unified group navigation; also sets the navigation direction.
   // Workaround for a Next.js 16.2 static-export regression: navigating to a
   // same-pathname URL with an empty search string causes `router.replace()`
   // to silently no-op (e.g. `/library?group=foo` -> `/library`), which broke
@@ -463,9 +455,6 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     (targetGroup: string, shelfId?: string) => {
       const params = new URLSearchParams(window.location.search);
       const currentGroup = params.get('group') || '';
-
-      // Save current scroll position BEFORE navigation
-      saveScrollPosition(currentGroup);
 
       // Detect and set navigation direction
       const direction = currentGroup && !targetGroup ? 'back' : 'forward';
@@ -558,7 +547,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     const selectedFiles: SelectedFile[] = event.detail.files;
     const groupId: string = event.detail.groupId || '';
     if (selectedFiles.length === 0) return;
-    await importBooks(selectedFiles, groupId);
+    await importBooks(selectedFiles, groupId, { skipped: event.detail.skipped });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -923,11 +912,6 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     setLibrarySearchConfig(config);
   }, [searchParams]);
 
-  useEffect(() => {
-    const group = searchParams?.get('group') || '';
-    restoreScrollPosition(group);
-  }, [searchParams, restoreScrollPosition]);
-
   // Track the current virtual group for the navigation header.
   useEffect(() => {
     const groupId = searchParams?.get('group') || '';
@@ -982,7 +966,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   const importBooks = (
     files: SelectedFile[],
     groupId?: string,
-    options: { silent?: boolean } = {},
+    options: { silent?: boolean; skipped?: string[] } = {},
   ): Promise<{ failedPaths: string[]; importedCount: number }> =>
     // Whole runs are serialized (see enqueueImportRun); the lookup index is
     // built inside the run so a queued run sees everything the previous one
@@ -992,7 +976,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   const importBooksRun = async (
     files: SelectedFile[],
     groupId?: string,
-    options: { silent?: boolean } = {},
+    options: { silent?: boolean; skipped?: string[] } = {},
   ): Promise<{ failedPaths: string[]; importedCount: number }> => {
     setLoading(true);
     const { library } = useLibraryStore.getState();
@@ -1006,7 +990,16 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     // casing must hash to the same key, so the in-place fast path in
     // importBook can recognize a re-import of the same file.
     const lookupIndex = buildBookLookupIndex(library, appService?.osPlatform);
-    const failedImports: Array<{ filename: string; errorMessage: string }> = [];
+    const failedImports: FailedImport[] = [];
+    // Files the picker or drop skipped for their format are reported with this
+    // run's own failures, one row each so the dialog's count matches. A toast
+    // of their own was replaced by this run's success or failure toast (#6991).
+    if (options.skipped?.length) {
+      const errorMessage = _(getImportErrorMessage('Unsupported format'));
+      for (const filename of options.skipped) {
+        failedImports.push({ filename, errorMessage });
+      }
+    }
     const failedPaths: string[] = [];
     const successfulImports: string[] = [];
 
@@ -1187,9 +1180,12 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     const existingPaths = collectKnownSourcePaths(library, osPlatform);
     for (const key of autoImportFailedPathsRef.current) existingPaths.add(key);
     const newFiles: SelectedFile[] = [];
-    const watchedExts = SUPPORTED_BOOK_EXTS.filter((ext) => ext !== 'rbooks');
+    // Read from the live store: the scan that follows a dialog import can run
+    // before this closure sees the formats that import just recorded.
+    const formatsByFolder = useSettingsStore.getState().settings.autoImportFolderFormats;
     for (const folder of folders) {
       try {
+        const watchedExts = getWatchedFolderExtensions(folder, formatsByFolder);
         if (!autoImportGrantedFoldersRef.current.has(folder)) {
           await appService.allowPathsInScopes?.([folder], true);
           autoImportGrantedFoldersRef.current.add(folder);
@@ -1403,14 +1399,17 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       return;
     }
     selectFiles({ type: 'books', multiple: true }).then((result) => {
-      if (result.files.length === 0 || result.error) return;
-      importBooks(result.files, getImportTargetGroupId());
+      if (!result.error) importPickedBooks(result.files, result.skipped);
     });
   };
 
-  useAndroidPickedBooks(appService, (files) => {
-    importBooks(files, getImportTargetGroupId());
-  });
+  // Picked books, with the names the picker skipped for their format.
+  const importPickedBooks = (files: SelectedFile[], skipped: string[] = []) => {
+    if (files.length > 0) importBooks(files, getImportTargetGroupId(), { skipped });
+    else toastSkippedBooks(_, skipped);
+  };
+
+  useAndroidPickedBooks(appService, importPickedBooks);
 
   const handleClipWebPage = async (page: WebBrowserPage) => {
     setIsSelectMode(false);
@@ -1697,8 +1696,10 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
    * per the user's per-folder "Auto-import new books from this folder" choice.
    * `flatten` records the same import's "Folder Structure" pick so later scans
    * can group newly-found books exactly like this import did — it is tracked in
-   * a parallel list because only flattened folders need an entry. A no-op when
-   * the folder is already in the desired state. Errors are swallowed — the
+   * a parallel list because only flattened folders need an entry. `extensions`
+   * records the import's ticked formats, so later scans pick up only those;
+   * omitted, the folder keeps the formats it has. A no-op when the folder is
+   * already in the desired state. Errors are swallowed — the
    * import itself still succeeds; we just won't watch (or stop watching) the
    * folder until the next successful settings write.
    */
@@ -1706,16 +1707,26 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     directory: string,
     enabled: boolean,
     flatten: boolean,
+    extensions?: string[],
   ): Promise<void> => {
     const target = normalizeRoot(directory);
     if (!target) return;
     const liveSettings = useSettingsStore.getState().settings;
     const existing = liveSettings.autoImportFolders ?? [];
     const existingFlatten = liveSettings.autoImportFlattenFolders ?? [];
-    const present = existing.some((r) => normalizeRoot(r) === target);
+    const entry = existing.find((r) => normalizeRoot(r) === target);
+    const present = entry !== undefined;
     const flattenPresent = existingFlatten.some((r) => normalizeRoot(r) === target);
     const flattenWanted = enabled && flatten;
-    if (enabled === present && flattenWanted === flattenPresent) return;
+    // Keyed by the path as listed in autoImportFolders, which is what the scan
+    // iterates.
+    const folder = entry ?? directory;
+    const formats = { ...liveSettings.autoImportFolderFormats };
+    if (!enabled) delete formats[folder];
+    else if (extensions) formats[folder] = extensions;
+    const formatsChanged =
+      formats[folder]?.join() !== liveSettings.autoImportFolderFormats?.[folder]?.join();
+    if (enabled === present && flattenWanted === flattenPresent && !formatsChanged) return;
     // Append only when the folder isn't listed yet: re-adding an existing entry
     // would move it to the end and shuffle the Watched Folders list under the
     // user's finger every time they flip a row's structure.
@@ -1730,6 +1741,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       ...liveSettings,
       autoImportFolders: next,
       autoImportFlattenFolders: nextFlatten,
+      autoImportFolderFormats: formats,
     };
     setSettings(nextSettings);
     try {
@@ -1795,7 +1807,12 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     // checkbox. `result.autoImport` already implies `readInPlace` (the dialog
     // gates it), so registration above has run; unchecking removes the folder
     // from the watched set while leaving it registered as read-in-place.
-    await setAutoImportFolder(result.directory, result.autoImport, result.flatten);
+    await setAutoImportFolder(
+      result.directory,
+      result.autoImport,
+      result.flatten,
+      result.extensions,
+    );
 
     // Re-grant scopes for the directory before scanning. This matters
     // when `result.directory` came from somewhere the dialog plugin
@@ -1867,7 +1884,8 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     // preserving structure we leave groupId undefined so importBooks
     // derives nested groupNames from each file's basePath.
     const targetGroupId = result.flatten ? searchParams?.get('group') || '' : undefined;
-    importBooks(toImportFiles, targetGroupId);
+    // Awaited, so a drop waiting on its folders waits for the books too.
+    await importBooks(toImportFiles, targetGroupId);
   };
 
   const handleSetSelectMode = (selectMode: boolean) => {
@@ -1978,6 +1996,9 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     handleLibraryNavigation(group);
   };
 
+  const isWebPwa = appService?.appPlatform === 'web' && appService.hasSafeAreaInset;
+  const libraryBgClass = viewSettings?.isEink ? 'bg-base-100' : 'bg-base-200';
+
   if (
     !appService ||
     !insets ||
@@ -1985,7 +2006,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     checkLastOpenBooks ||
     checkPendingLaunchLink
   ) {
-    return <div className='full-height bg-base-200' />;
+    return <div className={clsx('full-height bg-base-200', isWebPwa && 'fixed inset-0')} />;
   }
 
   const showBookshelf = libraryLoaded || libraryBooks.length > 0;
@@ -1996,12 +2017,13 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       aria-label={_('Your Library')}
       className={clsx(
         'library-page text-base-content full-height flex select-none flex-col overflow-hidden',
-        viewSettings?.isEink ? 'bg-base-100' : 'bg-base-200',
+        libraryBgClass,
+        isWebPwa && 'fixed inset-0',
         appService?.hasRoundedWindow && isRoundedWindow && 'window-border rounded-window',
       )}
     >
       <div
-        className='relative top-0 z-40 w-full'
+        className={clsx('top-0 z-40 w-full', isWebPwa ? ['sticky', libraryBgClass] : 'relative')}
         role='banner'
         tabIndex={-1}
         aria-label={_('Library Header')}
@@ -2053,8 +2075,14 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           max='100'
         />
       </div>
-      {(loading || isSyncing) && (
-        <div className='fixed inset-0 z-50 flex items-center justify-center'>
+      {(loading || isSyncing || isPullingLibrary) && (
+        <div
+          className={clsx(
+            'fixed inset-0 z-50 flex items-center justify-center',
+            // The pull alone can take minutes, or hang: keep the empty library usable meanwhile.
+            !loading && !isSyncing && 'pointer-events-none',
+          )}
+        >
           <Spinner loading />
         </div>
       )}
@@ -2282,7 +2310,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
 
 const LibraryPage = () => {
   return (
-    <Suspense fallback={<div className='full-height' />}>
+    <Suspense fallback={<div className='full-height bg-base-200' />}>
       <LibraryPageWithSearchParams />
     </Suspense>
   );

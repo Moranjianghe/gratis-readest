@@ -14,6 +14,7 @@ import { Insets } from '@/types/misc';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
+import { getBookProgress, setPagePreview } from '@/store/readerProgressStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useCustomFontStore } from '@/store/customFontStore';
@@ -69,9 +70,10 @@ import { applyScrollableStyle, applyTableTouchScroll } from '@/utils/scrollable'
 import { bindInlineEventHandlers } from '@/utils/inlineEventHandlers';
 import { classifyAndTagStandaloneDiagrams } from '@/utils/imageClassifier';
 import { mountAdditionalFonts, mountCustomFont } from '@/styles/fonts';
-import { mountWhiteTransparencyFilter } from '@/utils/imageBackground';
+import { mountDarkMonochromeFilter, mountWhiteTransparencyFilter } from '@/utils/imageBackground';
 import { layoutWarichu, relayoutWarichu } from '@/utils/warichu';
 import { refreshSectionGlosses, whenSelectionClears } from '@/app/reader/utils/wordlensSection';
+import { keepScrolledPosition } from '@/app/reader/utils/keepScrolledPosition';
 import { useVocabularyStore } from '@/store/vocabularyStore';
 import { vocabularyLang } from '@/services/vocabulary/entry';
 import { initVocabularySync } from '@/services/vocabulary/vocabularySync';
@@ -186,6 +188,13 @@ const PositionFollowers: React.FC<{
   );
 };
 
+// Foliate rounds a location down, so the book's last page reads total / total.
+const pageInfoAt = ({ current, next, total }: PageInfo, atEnd: boolean): PageInfo => ({
+  current: atEnd && total > 0 ? total - 1 : current,
+  next,
+  total,
+});
+
 const FoliateViewer: React.FC<{
   bookKey: string;
   bookDoc: BookDoc;
@@ -219,8 +228,6 @@ const FoliateViewer: React.FC<{
   const setConfig = useBookDataStore((s) => s.setConfig);
   const { applyBackgroundTexture } = useBackgroundTexture();
   const { applyEinkMode } = useEinkMode();
-  const { registerBrightnessListeners, overlayVisible, overlayLevel } =
-    useBrightnessGesture(bookKey);
   const bookData = getBookData(bookKey);
   const viewState = getViewState(bookKey);
   const viewSettings = getViewSettings(bookKey);
@@ -246,6 +253,11 @@ const FoliateViewer: React.FC<{
   const autoScroll = useAutoScroll(bookKey, viewRef, wipeCommitRef);
   const { registerSpeedListeners, overlayVisible: speedOverlayVisible } =
     useAutoScrollSpeedGesture(autoScroll);
+  // The page copy of an Auto Scroll wipe takes the page's touches while up.
+  const { registerBrightnessListeners, overlayVisible, overlayLevel } = useBrightnessGesture(
+    bookKey,
+    autoScroll.wipeCopyRef,
+  );
 
   // The book document outlives this view: bookDataStore keeps it for the next
   // open, so listeners left on its transformTarget would keep the closed view,
@@ -391,10 +403,7 @@ const FoliateViewer: React.FC<{
     pendingRelocateRef.current = null;
     if (!event) return;
     const detail = event.detail;
-    const atEnd = viewRef.current?.renderer.atEnd || false;
-    const { current, next, total } = detail.location as PageInfo;
-    const currentPage = atEnd && total > 0 ? total - 1 : current;
-    const pageInfo = { current: currentPage, next, total };
+    const pageInfo = pageInfoAt(detail.location, viewRef.current?.renderer.atEnd || false);
     setProgress(
       bookKey,
       detail.cfi,
@@ -440,6 +449,39 @@ const FoliateViewer: React.FC<{
     // A CarPlay-only WebView can report "visible" without a phone scene
     // driving animation frames. TTS still needs its reading position.
     relocateTimeoutRef.current = setTimeout(commitRelocate, 100);
+  };
+
+  // A native page turn paints the next or previous page under its cover to
+  // capture it, header and footer included (#8068). Foliate names that page,
+  // then null once the reading position is back on screen.
+  const pagePreviewHandler = (event: Event) => {
+    const detail = (event as CustomEvent).detail;
+    const progress = getBookProgress(bookKey);
+    if (!detail?.location || !progress) {
+      setPagePreview(bookKey, null);
+      return;
+    }
+    const pageinfo = pageInfoAt(detail.location, detail.atEnd);
+    // What setProgress would store for a relocation to that page.
+    setPagePreview(bookKey, {
+      progress: {
+        ...progress,
+        location: detail.cfi,
+        sectionHref: detail.tocItem?.href,
+        sectionLabel: detail.tocItem?.label,
+        pageItem: detail.pageItem,
+        section: detail.section,
+        pageinfo,
+        timeinfo: detail.time,
+        fraction: detail.fraction,
+        index: detail.section.current,
+        range: detail.range,
+        page: pageinfo.current + 1,
+      },
+      page: detail.page,
+      pages: detail.pages,
+      atEnd: detail.atEnd,
+    });
   };
 
   useEffect(() => {
@@ -643,8 +685,10 @@ const FoliateViewer: React.FC<{
         writingDir?.vertical || viewSettings.writingMode.includes('vertical') || false;
       // Fixed-layout books carry no writing mode; their direction may come
       // from the document itself (PDF ViewerPreferences /Direction /R2L). The
-      // UI language is the last resort, for a book that says nothing at all.
-      const documentRtl = writingDir?.rtl || getDirFromUILanguage() === 'rtl' || false;
+      // UI language is the last resort, for a book that says nothing at all:
+      // a book that names its language (an English book) is not paged RTL.
+      const uiRtl = !bookDoc.metadata?.language?.length && getDirFromUILanguage() === 'rtl';
+      const documentRtl = writingDir?.rtl || uiRtl;
       const newRtl = getPageProgressionRTL(viewSettings.writingMode, bookDoc.dir, documentRtl);
       // Continuous scrolling keeps the neighbouring sections mounted, and they
       // finish loading *after* the one being read. A horizontal front matter
@@ -679,11 +723,14 @@ const FoliateViewer: React.FC<{
         const pageSettings = getPageViewSettings(viewSettings);
         applyFixedlayoutStyles(detail.doc, pageSettings, undefined, bookData.book?.format);
         if (bookData.book?.format === 'PDF' && renderer) {
-          renderer.pageColors = getPDFPageColors(pageSettings, getThemeCode());
+          // foliate-js fixed-layout reads `this.#pageColors.background` directly
+          // when re-rendering; pass `{}` rather than `undefined` to clear (#8137).
+          renderer.pageColors = getPDFPageColors(pageSettings, getThemeCode()) ?? {};
         }
       }
 
       mountWhiteTransparencyFilter(detail.doc);
+      mountDarkMonochromeFilter(detail.doc, getThemeCode().fg);
       applyImageStyle(detail.doc, useThemeStore.getState().isDarkMode, bookData?.isFixedLayout);
       applyScrollableStyle(detail.doc);
       applyTableTouchScroll(detail.doc);
@@ -837,6 +884,11 @@ const FoliateViewer: React.FC<{
       allowDownload,
       vocabulary: useVocabularyStore.getState().getLearningAndMastered(vocabularyLang(bookLang)),
       onGlossesChanged: () => eventDispatcher.dispatch('wordlens-glosses-changed', { bookKey }),
+      keepPosition: (doc: Document, change: () => void) => {
+        const renderer = viewRef.current?.renderer;
+        if (renderer) keepScrolledPosition(renderer, doc, change);
+        else change();
+      },
       onProgress: () => {
         if (wordLensToastShownRef.current) return;
         wordLensToastShownRef.current = true;
@@ -1049,6 +1101,7 @@ const FoliateViewer: React.FC<{
     onLoad: docLoadHandler,
     onStabilized: stabilizedHandler,
     onRelocate: progressRelocateHandler,
+    onPreview: pagePreviewHandler,
     onRendererRelocate: docRelocateHandler,
     onNavigateStart: navigateStartHandler,
     onNavigateEnd: navigateEndHandler,
@@ -1097,7 +1150,7 @@ const FoliateViewer: React.FC<{
           isScript: boolean;
           type: string;
           href: string;
-          url?: string;
+          url?: Promise<string | undefined>;
           allow?: boolean;
         }>;
         if (detail.isScript) {
@@ -1105,18 +1158,20 @@ const FoliateViewer: React.FC<{
         }
         if (isFontType(detail.type) && detail.href?.startsWith('fonts/')) {
           const fontFileName = detail.href.split('/').pop()?.toLowerCase();
-          getAvailableFonts().forEach(async (font) => {
-            const customFontFileName = font.path.split('/').pop()?.toLowerCase();
-            if (fontFileName && fontFileName === customFontFileName) {
-              if (!font.loaded) {
-                const loadedFont = await loadFont(envConfig, font.id);
-                font.blobUrl = loadedFont?.blobUrl;
-              }
-              if (font.blobUrl) {
-                detail.url = font.blobUrl;
-              }
-            }
-          });
+          // A cloud-only font has no file on disk yet; prefer one already loaded.
+          const fonts = getAvailableFonts().filter(
+            (font) =>
+              !font.unavailable && font.path.split('/').pop()?.toLowerCase() === fontFileName,
+          );
+          const font = fonts.find((font) => font.loaded) ?? fonts[0];
+          // foliate reads `detail.url` as soon as this handler returns, then
+          // returns it from its async loadItem, so it waits for the promise.
+          if (font) {
+            detail.url = loadFont(envConfig, font.id).then(
+              (font) => font.blobUrl,
+              () => undefined,
+            );
+          }
         }
       };
       const viewWidth = appService?.isMobile ? screen.width : window.innerWidth;
@@ -1417,6 +1472,7 @@ const FoliateViewer: React.FC<{
           applyFixedlayoutStyles(doc, pageSettings, undefined, bookData?.book?.format);
         }
         applyThemeModeClass(doc, isDarkMode);
+        mountDarkMonochromeFilter(doc, getThemeCode().fg);
         classifyAndTagStandaloneDiagrams(doc, isDarkMode, bookData?.isFixedLayout);
         applyScrollModeClass(doc, viewSettings.scrolled || false);
         applyEinkModeAttribute(doc, viewSettings.isEink || false);
@@ -1424,7 +1480,7 @@ const FoliateViewer: React.FC<{
       });
 
       if (bookData?.book?.format === 'PDF' && themeCode && renderer) {
-        renderer.pageColors = getPDFPageColors(pageSettings, themeCode);
+        renderer.pageColors = getPDFPageColors(pageSettings, themeCode) ?? {};
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1692,27 +1748,38 @@ const FoliateViewer: React.FC<{
         {...touchHandlers}
       />
       {autoscrollAnchor && <AutoscrollIndicator anchor={autoscrollAnchor} />}
+      {/* The copy of the page being read during a page wipe (revealPageWipe):
+          over the page, under its header, footer and the controls. Kept
+          after a session ends, until the turn back under the copy lands.
+          Hidden itself: the copy shows itself while it is up. Painted while
+          empty, the host covered the scrolled-mode overlay scrollbar, so
+          Chromium never saw the pointer over it and a paused thumb drag was
+          lost (#7796). */}
+      <div
+        ref={autoScroll.wipeCopyRef}
+        className='pointer-events-none invisible absolute inset-0'
+      />
       {autoScroll.active && autoScroll.wipe && (
-        // The edge of a page wipe, moved by useAutoScroll every frame: the next
-        // page is pulled down over the page being read like a blind, and its
-        // edge casts a short shadow onto it, with a lit rim on dark themes.
-        // E-ink gets a plain 1px line (the global rule drops `shadow-`). The
-        // full-cell layer keeps the edge above the page snapshot.
-        <div
-          aria-hidden
-          data-page-wipe-above=''
-          className='pointer-events-none absolute inset-0 z-10 overflow-hidden'
-        >
-          <div
-            ref={autoScroll.wipeLineRef}
-            className={clsx(
-              'absolute left-0 top-0 h-2',
-              'not-eink:bg-linear-to-b theme-dark:from-black/55 from-black/30 to-transparent',
-              'theme-dark:shadow-[inset_0_1px_0_rgb(255_255_255/0.4)]',
-              'eink:border-base-content eink:border-t',
-            )}
-          />
-        </div>
+        <>
+          {/* The edge of a page wipe, moved by useAutoScroll every frame: the
+              next page is pulled over the page being read like a blind, down
+              horizontal lines and across vertical ones in reading order, and
+              its edge casts a short shadow onto that page, with a lit rim on
+              dark themes. E-ink gets a plain 1px line (the global rule drops
+              `shadow-`). */}
+          <div aria-hidden className='pointer-events-none absolute inset-0 z-10 overflow-hidden'>
+            <div
+              ref={autoScroll.wipeLineRef}
+              className={clsx(
+                'absolute left-0 top-0',
+                'theme-dark:from-black/55 eink:border-base-content from-black/30 to-transparent',
+                'data-[axis=h]:not-eink:bg-linear-to-b data-[axis=h]:theme-dark:shadow-[inset_0_1px_0_rgb(255_255_255/0.4)] data-[axis=h]:eink:border-t data-[axis=h]:h-2',
+                'data-[axis=rtl]:not-eink:bg-linear-to-l data-[axis=rtl]:theme-dark:shadow-[inset_-1px_0_0_rgb(255_255_255/0.4)] data-[axis=rtl]:eink:border-r data-[axis=rtl]:w-2 data-[axis=rtl]:-translate-x-full',
+                'data-[axis=ltr]:not-eink:bg-linear-to-r data-[axis=ltr]:theme-dark:shadow-[inset_1px_0_0_rgb(255_255_255/0.4)] data-[axis=ltr]:eink:border-l data-[axis=ltr]:w-2',
+              )}
+            />
+          </div>
+        </>
       )}
       {autoScroll.active && (
         <AutoScrollControl

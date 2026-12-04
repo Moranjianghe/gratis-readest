@@ -51,6 +51,7 @@ vi.mock('@/store/customFontStore', () => ({
 vi.mock('@/app/reader/hooks/useFoliateEvents', () => ({ useFoliateEvents: () => {} }));
 vi.mock('@/app/reader/utils/footnoteHeuristics', () => ({
   shouldCheckAsFootnote: () => false,
+  linksToDeclaredNote: () => false,
   isLinkTargetVisible: () => true,
 }));
 vi.mock('@/app/reader/utils/annotatorUtil', () => ({
@@ -82,6 +83,9 @@ vi.mock('foliate-js/footnotes.js', () => {
   }
   return { FootnoteHandler };
 });
+// Layout only: the X-Ray's names (#8227) bring in stores this event mock can't serve.
+vi.mock('@/app/reader/hooks/useXRayNames', () => ({ useXRayNames: () => {} }));
+
 vi.mock('@/utils/event', () => ({
   eventDispatcher: {
     on: (name: string, cb: (e: CustomEvent) => void) => {

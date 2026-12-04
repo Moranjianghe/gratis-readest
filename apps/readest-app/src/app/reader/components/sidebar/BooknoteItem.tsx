@@ -110,16 +110,13 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   const revealOnHover = !appService?.isIOSApp;
   const itemRef = useRef<HTMLLIElement>(null);
   const longPressedRef = useRef(false);
-  const { handlers: longPressHandlers } = useLongPress(
-    {
-      onLongPress: () => {
-        longPressedRef.current = true;
-        itemRef.current?.focus({ preventScroll: true });
-      },
-      threshold: 300,
+  const { handlers: longPressHandlers } = useLongPress({
+    onLongPress: () => {
+      longPressedRef.current = true;
+      itemRef.current?.focus({ preventScroll: true });
     },
-    [],
-  );
+    threshold: 300,
+  });
 
   const handleClickItem = (event: React.MouseEvent | React.KeyboardEvent) => {
     event.preventDefault();
@@ -130,7 +127,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
     eventDispatcher.dispatch('navigate', { bookKey, cfi });
 
     onClick?.();
-    getView(bookKey)?.goTo(cfi, { focus: true });
+    getView(bookKey)?.goTo(cfi, { focus: true, step: 'booknotes' });
   };
 
   const deleteNote = (note: BookNote) => {

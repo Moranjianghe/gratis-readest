@@ -6,22 +6,25 @@ import {
   PiArrowsClockwise,
   PiBookOpenText,
   PiBooks,
+  PiCards,
   PiCardsThree,
   PiDotsThreeVertical,
   PiDownloadSimple,
   PiExport,
   PiFileCsv,
-  PiGlobe,
   PiSpeakerHigh,
 } from 'react-icons/pi';
 import type { IconType } from 'react-icons';
 
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
+import { useSettingsStore } from '@/store/settingsStore';
 import { useVocabularyStore } from '@/store/vocabularyStore';
+import { ankiProfileOf } from '@/services/vocabulary/anki';
 import {
   filterEntries,
   lastSeen,
+  listBookGroups,
   listBooks,
   listLanguages,
   type VocabularySort,
@@ -37,8 +40,12 @@ import MenuItem from '@/components/MenuItem';
 import AnkiAudioPanel from './AnkiAudioPanel';
 import AnkiEntryPanel from './AnkiEntryPanel';
 import AnkiImportPanel from './AnkiImportPanel';
+import AnkiProfilesPanel from './AnkiProfilesPanel';
 import VocabularyDetail from './VocabularyDetail';
 import { useAnkiLink } from './useAnkiLink';
+
+// The Profile chip's value for words on Readest's own cards.
+const READEST_CARDS = 'readest';
 
 // The picker lines up with a chip's edge; a half-hidden chip at the end of the
 // row would open a half-hidden picker.
@@ -107,21 +114,34 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
   const { appService } = useEnv();
   const entries = useVocabularyStore((s) => s.entries);
   const [state, setState] = useState<VocabularyState | undefined>();
-  const [bookHash, setBookHash] = useState('');
+  const [bookGroup, setBookGroup] = useState<ReturnType<typeof listBookGroups>[number]>();
   const [lang, setLang] = useState('');
+  const [profileId, setProfileId] = useState('');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<VocabularySort>('recent');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const anki = useAnkiLink();
+  const ankiProfiles = useSettingsStore((s) => s.settings.ankiProfiles);
+  // Profiles shape Sync's cards, so the filter shows only where Sync runs.
+  const profiles = anki.available ? (ankiProfiles?.profiles ?? []) : [];
 
   const all = useMemo(() => Object.values(entries), [entries]);
   const books = useMemo(() => listBooks(all), [all]);
+  const bookGroups = useMemo(() => listBookGroups(books), [books]);
+  // A lookup can fill in an edition's author and move it into a named group.
+  // Carry the selected edition into that group instead of clearing the filter.
+  const selectedBookGroup = bookGroup
+    ? (bookGroups.find((group) => group.id === bookGroup.id) ??
+      bookGroups.find((group) => [...bookGroup.hashes].some((hash) => group.hashes.has(hash))))
+    : undefined;
+  if (bookGroup !== selectedBookGroup) setBookGroup(selectedBookGroup);
   const languages = useMemo(
     () =>
       listLanguages(all)
         .map((code) => ({
           value: code,
           label: code === 'und' ? _('Unknown') : languageLabel(code),
+          count: all.filter((e) => !e.deletedAt && e.lang === code).length,
         }))
         .sort((a, b) => a.label.localeCompare(b.label)),
     [all, _],
@@ -129,14 +149,30 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
   // Deleting a language's last word drops it from the list, and the filter with
   // it; the language coming back later doesn't turn the filter on again.
   if (lang && !languages.some((l) => l.value === lang)) setLang('');
+  // A profile deleted here or on another device takes its filter with it, and
+  // all of them go when AnkiDroid does.
+  const profileShown =
+    profileId === READEST_CARDS ? profiles.length > 0 : profiles.some((p) => p.id === profileId);
+  if (profileId && !profileShown) setProfileId('');
   const byBook = useMemo(
     () =>
-      filterEntries(all, { bookHash: bookHash || undefined, lang: lang || undefined, query }, sort),
-    [all, bookHash, lang, query, sort],
+      filterEntries(
+        all,
+        { bookHashes: selectedBookGroup?.hashes, lang: lang || undefined, query },
+        sort,
+      ),
+    [all, selectedBookGroup, lang, query, sort],
+  );
+  const byProfile = useMemo(
+    () =>
+      profileId
+        ? byBook.filter((e) => (ankiProfileOf(e, ankiProfiles)?.id ?? READEST_CARDS) === profileId)
+        : byBook,
+    [byBook, profileId, ankiProfiles],
   );
   const shown = useMemo(
-    () => (state ? byBook.filter((e) => e.state === state) : byBook),
-    [byBook, state],
+    () => (state ? byProfile.filter((e) => e.state === state) : byProfile),
+    [byProfile, state],
   );
   const selected = selectedId ? entries[selectedId] : undefined;
   const detail = selected && !selected.deletedAt ? selected : undefined;
@@ -158,7 +194,8 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
 
   const exportAs = async (format: 'csv' | 'anki') => {
     if (format === 'anki' && !anki.guardFileExport()) return;
-    const content = format === 'csv' ? toCsv(shown) : toAnkiText(shown);
+    const content =
+      format === 'csv' ? toCsv(shown) : toAnkiText(shown, await anki.fileExportEntries(shown));
     const filename = format === 'csv' ? 'readest-vocabulary.csv' : 'readest-vocabulary-anki.txt';
     const saved = await appService?.saveFile(filename, content, {
       mimeType: format === 'csv' ? 'text/csv' : 'text/plain',
@@ -172,9 +209,18 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
 
   const panel = anki.audioPrompt ? (
     <AnkiAudioPanel onAnswer={anki.answerAudioPrompt} />
+  ) : anki.profilesState ? (
+    <AnkiProfilesPanel
+      {...anki.profilesState}
+      languages={languages}
+      books={books}
+      onSave={anki.saveProfiles}
+      onCancel={anki.closeProfiles}
+    />
   ) : anki.entryPicker ? (
     <AnkiEntryPanel
       {...anki.entryPicker}
+      sync={anki.available}
       onSave={anki.saveEntryPicker}
       onCancel={anki.closeEntryPicker}
     />
@@ -309,13 +355,21 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
             )}
             {anki.available && (
               <MenuItem
-                label={_('Dictionary for Anki Cards...')}
+                label={_('Anki Card Profiles...')}
                 description={anki.premiumBadge}
-                Icon={PiBookOpenText}
+                Icon={PiCards}
                 transient
-                onClick={() => void anki.openEntryPicker()}
+                onClick={() => void anki.openProfiles()}
               />
             )}
+            {/* Everywhere: the file export puts the entries on its cards too. */}
+            <MenuItem
+              label={_('Dictionary for Anki Cards...')}
+              description={anki.premiumBadge}
+              Icon={PiBookOpenText}
+              transient
+              onClick={() => void anki.openEntryPicker()}
+            />
             {anki.available && anki.audioDeclined && (
               <MenuItem
                 label={_('Add Audio to Anki Cards')}
@@ -330,6 +384,48 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
         </Dropdown>
       </div>
 
+      {/* Language comes first (#8022): each language's words are a list of their own. */}
+      {languages.length > 1 && (
+        <div
+          role='group'
+          aria-label={_('Language')}
+          // Arrows pick the next language. Capture phase: Dialog stops every
+          // keydown at its own node, so a bubbling handler never runs.
+          onKeyDownCapture={(e) => {
+            const rtl = getComputedStyle(e.currentTarget).direction === 'rtl';
+            const step = { ArrowLeft: rtl ? 1 : -1, ArrowRight: rtl ? -1 : 1 }[e.key];
+            const tabs = [...e.currentTarget.querySelectorAll('button')];
+            const tab = step && tabs[tabs.indexOf(e.target as HTMLButtonElement) + step];
+            if (!tab) return;
+            e.preventDefault();
+            tab.focus();
+            tab.click();
+          }}
+          className='no-scrollbar -mx-4 flex scroll-px-4 items-center gap-1 overflow-x-auto px-4 pb-2 sm:-mx-6 sm:scroll-px-6 sm:px-6'
+        >
+          {[
+            { value: '', label: _('All'), count: languages.reduce((n, l) => n + l.count, 0) },
+            ...languages,
+          ].map((l) => (
+            <button
+              key={l.value}
+              type='button'
+              aria-pressed={lang === l.value}
+              onClick={() => setLang(l.value)}
+              className={clsx(
+                'flex h-9 shrink-0 items-center gap-1.5 rounded-full px-4 font-medium whitespace-nowrap',
+                lang === l.value
+                  ? 'eink-bordered bg-base-200'
+                  : 'not-eink:text-base-content/60 not-eink:hover:text-base-content',
+              )}
+            >
+              <span>{l.label}</span>
+              <span className='not-eink:opacity-60 text-xs tabular-nums'>{l.count}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       <div
         role='group'
         aria-label={_('Filter')}
@@ -337,7 +433,9 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
       >
         {stateFilters.map((f) => {
           const active = state === f.state;
-          const count = f.state ? byBook.filter((e) => e.state === f.state).length : byBook.length;
+          const count = f.state
+            ? byProfile.filter((e) => e.state === f.state).length
+            : byProfile.length;
           return (
             <button
               key={f.label}
@@ -357,20 +455,24 @@ const VocabularyView: React.FC<VocabularyViewProps> = ({ onOpenBook }) => {
         <FilterChip
           icon={PiBooks}
           label={_('Book')}
-          value={bookHash}
-          onChange={setBookHash}
+          value={selectedBookGroup?.id ?? ''}
+          onChange={(id) => setBookGroup(bookGroups.find((group) => group.id === id))}
           options={[
             { value: '', label: _('All Books') },
-            ...books.map((b) => ({ value: b.hash, label: b.title })),
+            ...bookGroups.map((group) => ({ value: group.id, label: group.label })),
           ]}
         />
-        {languages.length > 1 && (
+        {profiles.length > 0 && (
           <FilterChip
-            icon={PiGlobe}
-            label={_('Language')}
-            value={lang}
-            onChange={setLang}
-            options={[{ value: '', label: _('All Languages') }, ...languages]}
+            icon={PiCards}
+            label={_('Profile')}
+            value={profileId}
+            onChange={setProfileId}
+            options={[
+              { value: '', label: _('All Profiles') },
+              { value: READEST_CARDS, label: _('Readest Vocabulary') },
+              ...profiles.map((p) => ({ value: p.id, label: p.name })),
+            ]}
           />
         )}
       </div>

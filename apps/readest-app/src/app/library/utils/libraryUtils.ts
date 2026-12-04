@@ -14,6 +14,7 @@ import {
   getBookPageCount,
   getContributorNames,
   isCurrentlyReadingBook,
+  isLastNameFirst,
 } from '@/utils/book';
 import { matchesFieldedQuery, parseFieldedQuery } from './fieldedQuery';
 import { getBookshelfField, textList } from '@/services/bookshelves/fields';
@@ -24,6 +25,27 @@ import { stubTranslation as _ } from '@/utils/misc';
 import { SIZE_PER_LOC, SIZE_PER_TIME_UNIT } from '@/services/constants';
 import { isFeedBook } from '@/services/rss/feedBookUrl';
 import { isAbsOfflineCapable, isAudiobook } from '@/utils/audiobook';
+
+// Only these pick which view is shown; sort, view and search update it in place.
+const NAVIGATION_PARAMS = ['group', 'shelf', 'groupBy'];
+/** Keys for a library URL's query string. `?group=` is All on its way to a bare URL. */
+export const bookshelfStreamKeys = (search: string) => {
+  const params = new URLSearchParams(search);
+  if (!params.get('group')) params.delete('group');
+  const navigation = new URLSearchParams();
+  for (const name of NAVIGATION_PARAMS) {
+    const value = params.get(name);
+    if (value) navigation.set(name, value);
+  }
+  return { scrollKey: params.toString(), navigationKey: navigation.toString() };
+};
+
+// How far a touch may drift during a hold on a cover and still select it.
+// The browser cancels the pointer once it starts a pan, so this only takes
+// effect where the platform's touch slop is larger than the 10 px tap limit:
+// desktop Chromium starts a pan past 15 px, while Android starts one at about
+// 8 px (its 8dp touch slop), so Android phones keep today's behavior.
+export const LIBRARY_TOUCH_LONG_PRESS_MOVE_THRESHOLD = 16;
 
 /** Valid sort types for the library */
 const VALID_SORT_TYPES: LibrarySortByType[] = Object.values(LibrarySortByType);
@@ -763,21 +785,50 @@ export const getBreadcrumbs = (currentPath: string) => {
 
 /**
  * Parse a combined author string into individual author names.
- * Handles common separators like ", ", " & ", " and ".
+ * Handles common separators like ", ", " & ", " and ", but keeps a name
+ * written last name first ("Hale, Tessa") whole in a book of that language.
+ * `onePerson` says each part names one person (see isLastNameFirst).
  */
-export const parseAuthors = (authorString: string): string[] => {
+export const parseAuthors = (
+  authorString: string,
+  bookLang?: string | string[],
+  onePerson = false,
+): string[] => {
   if (!authorString || !authorString.trim()) {
     return [];
   }
 
-  // Split by common separators: comma, ampersand, "and"
-  // Use regex to handle variations with different spacing
   const authors = authorString
-    .split(/\s*(?:,|&|\band\b)\s*/i)
+    .split(/\s*(?:&|\band\b)\s*/i)
+    .flatMap((part) => (isLastNameFirst(part, bookLang, onePerson) ? [part] : part.split(',')))
     .map((author) => author.trim())
     .filter((author) => author.length > 0);
 
   return authors;
+};
+
+/**
+ * A book's authors. The stored author joins separate creators in the book's
+ * language ("A und B", "A y B"), and parsing that join can't tell a
+ * conjunction from a name ("José Ortega y Gasset"), so read the creators
+ * while the stored author is still their join, not a user's edit.
+ *
+ * Each of several creators, an EPUB's dc:creator (or the OPDS author that
+ * replaced it) and a MOBI creator record names one person, so its comma is
+ * part of the name ("Le Guin, Ursula Kroeber", #8237). A PDF's Author, a
+ * comic's Writer or an Audiobookshelf author is free text that may list several.
+ */
+const getBookAuthors = (book: Book): string[] => {
+  const creators = book.metadata?.author;
+  if (!creators || formatAuthors(creators, book.primaryLanguage) !== book.author) {
+    return parseAuthors(book.author, book.primaryLanguage);
+  }
+  const onePerson =
+    (Array.isArray(creators) && creators.length > 1) ||
+    ['EPUB', 'MOBI', 'AZW', 'AZW3'].includes(book.format);
+  return getContributorNames(creators).flatMap((name) =>
+    parseAuthors(name, book.primaryLanguage, onePerson),
+  );
 };
 
 /**
@@ -887,7 +938,7 @@ const createAuthorGroups = (books: Book[]): (Book | BooksGroup)[] => {
       continue;
     }
 
-    const authors = parseAuthors(authorString);
+    const authors = getBookAuthors(book);
 
     if (authors.length === 0) {
       ungroupedBooks.push(book);
@@ -1121,7 +1172,9 @@ export const getGroupSortValue = (
     case LibrarySortByType.Author: {
       if (groupBy === LibraryGroupByType.Author) {
         // Author group: format the group name (single author) with last-name-first
-        return formatAuthors(group.name, 'en', true);
+        return isLastNameFirst(group.name, 'en', true)
+          ? group.name
+          : formatAuthors(group.name, 'en', true);
       }
       if (groupBy === LibraryGroupByType.Series) {
         // Series group: use the first book's author for sorting
