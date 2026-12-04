@@ -139,14 +139,12 @@ If it is not running, start it again using Node 24.
 
 ## Next Recommended Work
 
-1. Keep the upstream-sync classifier and its tests aligned with sensitive paths,
-   including every Tauri plugin permission directory.
-2. If a local-data migration is needed, make it explicit and user-controlled.
-3. Plan platform identity isolation as a separate migration before changing
+1. If a local-data migration is needed, make it explicit and user-controlled.
+2. Plan platform identity isolation as a separate migration before changing
    `com.bilingify.readest`; update Android/iOS generated projects, keychain,
    app groups, deep links, updater, and existing-user migration together.
-4. Before merging upstream, preserve the central policy boundary in
-   `appConfig.ts` and avoid invasive edits to upstream sync internals.
+3. Preserve the central policy boundary in `appConfig.ts` and avoid invasive
+   edits to upstream sync internals.
 
 ## Safety Notes
 
