@@ -17,12 +17,17 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Check sync token
+        env:
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_PAT }}
+        run: test -n "$SYNC_TOKEN" || { echo '::error::Set the UPSTREAM_SYNC_PAT repository secret.'; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_PAT }}
 
       - name: Merge upstream into main
         env:

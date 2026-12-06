@@ -18,6 +18,19 @@ def git(cwd, *args, input=None):
 
 
 class DirectUpstreamSyncTests(unittest.TestCase):
+    def test_checkout_uses_required_sync_token(self):
+        workflow = WORKFLOW.read_text()
+        self.assertIn("SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_PAT }}", workflow)
+        self.assertIn("token: ${{ secrets.UPSTREAM_SYNC_PAT }}", workflow)
+        check = workflow.split("        run: ", 1)[1].split("\n", 1)[0]
+        for token, expected in (("", 1), ("test-token", 0)):
+            result = subprocess.run(
+                ["bash", "-c", check], text=True, capture_output=True,
+                env={**os.environ, "SYNC_TOKEN": token},
+            )
+            self.assertEqual(result.returncode, expected)
+            self.assertNotIn("test-token", result.stdout + result.stderr)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

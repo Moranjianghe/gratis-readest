@@ -128,6 +128,11 @@ jobs:
         with:
           targets: ${{ matrix.config.rust_target }}
 
+      - name: Shorten Cargo home (Windows only)
+        if: matrix.config.release == 'windows'
+        shell: pwsh
+        run: '"CARGO_HOME=C:\cargo" >> $env:GITHUB_ENV'
+
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: nightly-${{ matrix.config.os }}-${{ matrix.config.release }}-${{ matrix.config.arch }}-cargo
