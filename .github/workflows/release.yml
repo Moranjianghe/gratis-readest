@@ -43,6 +43,7 @@ jobs:
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_CREATE_TOKEN: ${{ secrets.UPSTREAM_SYNC_PAT }}
         shell: bash
         run: |
           set -euo pipefail
@@ -67,34 +68,55 @@ jobs:
           fi
 
           release_tag="gratis-$upstream_tag"
+          main_sha=$source_sha
           releases=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate --slurp)
-          existing=$(jq -c --arg tag "$release_tag" '[.[][] | select(.tag_name == $tag)] | first // empty' <<<"$releases")
+          matches=$(jq -c --arg tag "$release_tag" '[.[][] | select(.tag_name == $tag)]' <<<"$releases")
+          match_count=$(jq 'length' <<<"$matches")
+          [ "$match_count" -le 1 ] || { echo '::error::Multiple releases use the target tag.'; exit 1; }
+          existing=$(jq -c 'first // empty' <<<"$matches")
           if [ -n "$existing" ]; then
             if [ "$(jq -r '.draft' <<<"$existing")" = false ]; then
               echo "Release $release_tag is already published."
               echo 'release_ready=false' >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo '::warning::An existing draft requires manual review; no assets will be overwritten.'
-            echo 'release_ready=false' >> "$GITHUB_OUTPUT"
-            exit 0
+            release_id=$(jq -er '.id | numbers' <<<"$existing")
+            assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/$release_id/assets?per_page=100" --paginate --slurp)
+            asset_count=$(jq '[.[][]] | length' <<<"$assets")
+            if [ "$asset_count" -ne 0 ]; then
+              echo "::warning::Draft $release_tag already has assets; stopping without overwriting them."
+              echo 'release_ready=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            source_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/$release_tag" --jq .sha)
+            tagged_version=$(git show "$source_sha:apps/readest-app/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).version))')
+            [ "$tagged_version" = "$version" ] || { echo '::error::Draft tag version does not match the upstream release.'; exit 1; }
+            git merge-base --is-ancestor "$upstream_sha" "$source_sha" || { echo '::error::Draft tag does not contain the upstream release commit.'; exit 1; }
+            git merge-base --is-ancestor "$source_sha" "$main_sha" || { echo '::error::Draft tag is not an ancestor of current main.'; exit 1; }
+            bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
+            release_url=$(jq -er '.html_url | strings' <<<"$existing")
+            release_title=$(jq -er '.name | strings' <<<"$existing")
+            release_note=$(jq -r '.body // ""' <<<"$existing")
+          else
+            tag_state=$(bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha")
+            if [ "$tag_state" = missing ]; then
+              [ -n "${RELEASE_CREATE_TOKEN:-}" ] || { echo '::error::Set the UPSTREAM_SYNC_PAT repository secret to create workflow-associated release tags.'; exit 1; }
+              GH_TOKEN="$RELEASE_CREATE_TOKEN" gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                -f "ref=refs/tags/$release_tag" -f "sha=$source_sha" --silent
+            fi
+            bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
+            notes=$(node -e 'const x=require("./apps/readest-app/release-notes.json").releases[process.argv[1]]||{}; console.log((x.notes||[]).map((n,i)=>`${i+1}. ${n}`).join("\n"))' "$version")
+            release_title="Gratis Readest $version"
+            release_note=$(printf 'Follows Readest %s at %s.\n\n%s' "$upstream_tag" "$upstream_sha" "$notes")
+            [ -n "${RELEASE_CREATE_TOKEN:-}" ] || { echo '::error::Set the UPSTREAM_SYNC_PAT repository secret to create the release draft.'; exit 1; }
+            release_url=$(GH_TOKEN="$RELEASE_CREATE_TOKEN" gh release create "$release_tag" --draft --verify-tag --title "$release_title" --notes "$release_note")
+            bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
+            release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$release_tag" --jq .id)
           fi
 
-          tag_state=$(bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha")
-          if [ "$tag_state" = missing ]; then
-            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f "ref=refs/tags/$release_tag" -f "sha=$source_sha" --silent
-          fi
-          bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
-          notes=$(node -e 'const x=require("./apps/readest-app/release-notes.json").releases[process.argv[1]]||{}; console.log((x.notes||[]).map((n,i)=>`${i+1}. ${n}`).join("\n"))' "$version")
-          release_title="Gratis Readest $version"
-          release_note=$(printf 'Follows Readest %s at %s.\n\n%s' "$upstream_tag" "$upstream_sha" "$notes")
-          release_url=$(gh release create "$release_tag" --draft --verify-tag --title "$release_title" --notes "$release_note")
-          bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
-          release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$release_tag" --jq .id)
           jq -n --arg version "$version" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{version:$version,pub_date:$pub_date,notes:"Gratis Readest release",platforms:{}}' > latest.json
-          gh release upload "$release_tag" latest.json --clobber
+          gh release upload "$release_tag" latest.json
 
           echo "release_ready=true" >> "$GITHUB_OUTPUT"
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
