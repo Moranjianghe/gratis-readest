@@ -120,7 +120,7 @@ export abstract class BaseAppService implements AppService {
 
   // Databases live at the resolved fs path on native and node; the web app
   // overrides both because its databases live in OPFS under flattened names,
-  // invisible to the IndexedDB-backed fs layer.
+  // invisible to the fs layer.
   async databaseExists(path: string, base: BaseDir): Promise<boolean> {
     return this.fs.exists(path, base);
   }
@@ -461,6 +461,22 @@ export abstract class BaseAppService implements AppService {
     } catch (err) {
       console.warn('Failed to clear downloaded TTS audio for deleted book', err);
     }
+    // Only purge drops the X-Ray: it costs tokens to make again, so the other
+    // deletes keep it, as they keep the book's progress and notes.
+    if (deleteAction === 'purge') {
+      try {
+        const [{ deleteXRay }, { stopXRayUpdate }] = await Promise.all([
+          import('@/services/xray/store'),
+          import('@/services/xray/xrayService'),
+        ]);
+        // A book closed while its X-Ray updates keeps updating; a book key
+        // starts with the book's hash.
+        stopXRayUpdate(book.hash);
+        await deleteXRay(this, book.hash);
+      } catch (err) {
+        console.warn('Failed to delete the X-Ray of a purged book', err);
+      }
+    }
   }
 
   async uploadFileToCloud(
@@ -588,6 +604,10 @@ export abstract class BaseAppService implements AppService {
 
   async refreshBookMetadata(book: Book): Promise<boolean> {
     return BookSvc.refreshBookMetadata(this.fs, book);
+  }
+
+  async extractBookCover(book: Book): Promise<Blob | null> {
+    return BookSvc.extractBookCover(this.fs, book);
   }
 
   async isBookAvailable(book: Book): Promise<boolean> {

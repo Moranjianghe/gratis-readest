@@ -19,6 +19,8 @@ export type BookFormat =
   | 'FBZ'
   | 'TXT'
   | 'MD'
+  // A zip of one Markdown file and its images: a TextPack, or a plain .zip (#8341)
+  | 'TEXTBUNDLE'
   | 'HTML'
   // Streaming audiobook from an Audiobookshelf server; filePath is abs://<serverId>/<itemId>
   | 'ABS'
@@ -327,6 +329,8 @@ export interface BookStyle {
   textIndent: number;
   fullJustification: boolean;
   hyphenation: boolean;
+  /* Hide runs of <br> and blank paragraphs. Set per book. */
+  removeBlankLines: boolean;
   theme: string;
   backgroundTextureId: string;
   backgroundOpacity: number;
@@ -763,6 +767,13 @@ export interface BookConfig {
    * like widePages: it depends on this screen's zoom and size.
    */
   panX?: number;
+  /**
+   * The size of the view a fixed-layout book's zoom applies to. A manual zoom
+   * keeps its glyph size when the view changes size (#8379), so the renderer
+   * scales the saved zoom from this box to the one the book reopens in.
+   * Device-local like panX.
+   */
+  zoomBox?: { width: number; height: number };
 
   lastSyncedAtConfig?: number;
   lastSyncedAtNotes?: number;

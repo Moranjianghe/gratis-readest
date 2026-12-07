@@ -15,22 +15,45 @@ for (const partiallyRecovered of [false, true]) {
 
     const libraryPath = `${APP_DATA_SUBDIR}/Books/library.json`;
     const readBooks = () =>
-      page.evaluate(
-        (path) =>
-          new Promise<{ hash: string; groupName?: string }[]>((resolve, reject) => {
-            const open = indexedDB.open('AppFileSystem');
-            open.onerror = () => reject(open.error);
-            open.onsuccess = () => {
-              const db = open.result;
-              const transaction = db.transaction('files');
-              const read = transaction.objectStore('files').get(path);
-              read.onsuccess = () => resolve(JSON.parse(read.result?.content || '[]'));
-              read.onerror = () => reject(read.error);
-              transaction.oncomplete = () => db.close();
-            };
-          }),
-        libraryPath,
-      );
+      page.evaluate(async (path): Promise<{ hash: string; groupName?: string }[]> => {
+        const supportsOpfs =
+          typeof FileSystemFileHandle !== 'undefined' &&
+          'createWritable' in FileSystemFileHandle.prototype &&
+          typeof navigator.storage?.getDirectory === 'function';
+        if (supportsOpfs) {
+          let root: FileSystemDirectoryHandle | undefined;
+          try {
+            root = await navigator.storage.getDirectory();
+          } catch {
+            root = undefined;
+          }
+          if (root) {
+            try {
+              const segments = path.split('/');
+              const name = segments.pop()!;
+              let directory = root;
+              for (const segment of segments)
+                directory = await directory.getDirectoryHandle(segment);
+              const file = await (await directory.getFileHandle(name)).getFile();
+              return JSON.parse(await file.text());
+            } catch {
+              return [];
+            }
+          }
+        }
+        return await new Promise<{ hash: string; groupName?: string }[]>((resolve, reject) => {
+          const open = indexedDB.open('AppFileSystem');
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const transaction = db.transaction('files');
+            const read = transaction.objectStore('files').get(path);
+            read.onsuccess = () => resolve(JSON.parse(read.result?.content || '[]'));
+            read.onerror = () => reject(read.error);
+            transaction.oncomplete = () => db.close();
+          };
+        });
+      }, libraryPath);
     await expect.poll(async () => (await readBooks()).length).toBe(1);
     const book = (await readBooks())[0]!;
     const key = 'readest.bookshelf.group-change.v1:readonly-e2e';
@@ -81,14 +104,27 @@ for (const partiallyRecovered of [false, true]) {
     );
     await page.addInitScript(
       ({ permittedWrites, libraryPath }) => {
-        const put = IDBObjectStore.prototype.put;
         let writes = 0;
+        const denied = (matches: boolean) =>
+          matches &&
+          localStorage.getItem('readest.e2e.deny-library-write') === 'true' &&
+          writes++ >= permittedWrites;
+
+        if (
+          typeof FileSystemFileHandle !== 'undefined' &&
+          'createWritable' in FileSystemFileHandle.prototype
+        ) {
+          const createWritable = FileSystemFileHandle.prototype.createWritable;
+          FileSystemFileHandle.prototype.createWritable = function (...args) {
+            if (denied(this.name === 'library.json' || this.name === 'library.json.bak'))
+              return Promise.reject(new Error('EACCES: library is readable but not writable'));
+            return createWritable.apply(this, args);
+          };
+        }
+
+        const put = IDBObjectStore.prototype.put;
         IDBObjectStore.prototype.put = function (value, ...args) {
-          if (
-            localStorage.getItem('readest.e2e.deny-library-write') === 'true' &&
-            (value?.path === libraryPath || value?.path === `${libraryPath}.bak`) &&
-            writes++ >= permittedWrites
-          )
+          if (denied(value?.path === libraryPath || value?.path === `${libraryPath}.bak`))
             throw new Error('EACCES: library is readable but not writable');
           return put.call(this, value, ...args);
         };
@@ -100,11 +136,13 @@ for (const partiallyRecovered of [false, true]) {
     await expect(library.bookCards()).toHaveCount(1);
     await expect(library.emptyState).toHaveCount(0);
     expect(await page.evaluate((key) => localStorage.getItem(key), key)).toBeTruthy();
+    const saved = await readBooks();
+    expect(saved.map((b) => b.hash)).toEqual([book.hash]);
     if (partiallyRecovered) {
-      expect((await readBooks())[0]?.groupName).toBe('Earlier');
+      expect(saved[0]?.groupName).toBe('Earlier');
       await expect(library.bookshelf.locator('[data-group-name="Earlier"]')).toBeVisible();
       expect(await page.evaluate((key) => localStorage.getItem(key + ':earlier'), key)).toBeNull();
-    } else expect((await readBooks())[0]?.groupName).toBeUndefined();
+    } else expect(saved[0]?.groupName).toBeUndefined();
 
     await page.evaluate(() => localStorage.removeItem('readest.e2e.deny-library-write'));
     await page.reload();

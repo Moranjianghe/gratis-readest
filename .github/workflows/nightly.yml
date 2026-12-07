@@ -128,9 +128,9 @@ jobs:
         with:
           targets: ${{ matrix.config.rust_target }}
 
-      # Cargo checks out git dependencies whole (the turso crates in the root
-      # Cargo.toml's [patch.crates-io]), and a turso test fixture there runs
-      # past 260 characters under ~/.cargo/git/checkouts. Cargo's libgit2
+      # Cargo checks out git dependencies whole (the turso crates patched in
+      # the root Cargo.toml and LocalSend's Flutter submodule); their deeper
+      # fixture files exceed 260 characters under ~/.cargo/git/checkouts. Cargo's libgit2
       # refuses such paths unless core.longpaths is set (#8305).
       - name: allow long paths in cargo git checkouts (Windows only)
         if: matrix.config.os == 'windows-latest'

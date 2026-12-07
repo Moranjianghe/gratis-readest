@@ -27,7 +27,7 @@ node -e "const fs=require('fs');let o=[];for(let n=1;n<=9;n++){try{for(const it 
 
 # Other pairs: WikDict SQLite (CC-BY-SA-3.0) + FrequencyWords (CC-BY-SA-4.0)
 for c in en es fr de pt it ru; do curl -sL -o ${c}_50k.txt https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/$c/${c}_50k.txt; done
-for p in es-en fr-en de-en pt-en it-en ru-en en-es en-fr en-de en-pt en-ru; do curl -sL -o $p.sqlite3 https://download.wikdict.com/dictionaries/sqlite/2/$p.sqlite3; done
+for p in es-en fr-en de-en pt-en it-en ru-en en-es en-fr en-de en-it en-pt en-ru; do curl -sL -o $p.sqlite3 https://download.wikdict.com/dictionaries/sqlite/2/$p.sqlite3; done
 
 # Source-language lemmatization lists (michmech) — used to lemmatize X→en source words
 for c in es fr de pt it ru; do curl -sL -o lemmatization-$c.txt https://raw.githubusercontent.com/michmech/lemmatization-lists/master/lemmatization-$c.txt; done
@@ -50,14 +50,19 @@ aria2c -x16 -s16 -o raw-wiktextract-data.jsonl.gz https://kaikki.org/dictionary/
 > **Lemmatization rule (all English-source pairs):** the gloss difficulty is gated by
 > the LEMMA's frequency rank. `en-en`/`en-zh` (built directly via `buildEnPack`) resolve
 > both inflected (`kept`→`keep`, via ECDICT `exchange`) AND transparently-derived forms
-> (`thickly`→`thick`, `kindness`→`kind`, `insufferable`→`suffer`, via
-> `enBaseFormCandidates` — suffixes `-ly/-ful/-ness/-less/-ward/-able/-ible` and negative
-> prefixes `un-/in-/im-/ir-/il-`) to their lemma. A candidate is accepted when the ECDICT
+> (`thickly`→`thick`, `kindness`→`kind`, via `enBaseFormCandidates` — suffixes
+> `-ly/-ful/-ness/-ward/-able/-ible`) to their lemma. A candidate is accepted when the ECDICT
 > `definition` names the base OR the Chinese `translation` shares a content character with
-> it (for meaning-shifting families whose def never names the base). Drift (`hardly`⇏
-> `hard`) and coincidental stems (`ally`⇏`ale`, `capable`⇏`cap`) are rejected by both
-> checks. en→X packs inherit this via the `en-en` table — `en-en` is the canonical
-> English lemma source.
+> it. Drift (`hardly`⇏`hard`) and coincidental stems (`ally`⇏`ale`, `capable`⇏`cap`) are
+> rejected by both checks. A form shows its lemma's gloss, so the negative prefixes
+> (`un-/in-/im-/ir-/il-`) and `-less` are never peeled: `illegal` would read as "legal".
+> (The runtime `effectiveRank` still peels them, but only to share a rank when the two
+> glosses overlap.) en→X packs inherit this via the `en-en` table — `en-en` is the
+> canonical English lemma source.
+>
+> **WikDict headwords:** an all-caps acronym (`PACE`) glosses only a word no other
+> headword has, and an en→X form whose own translations are all weak (WikDict's
+> `is_good`, e.g. `tears|archetti del vino`) is glossed by its lemma instead.
 ```bash
 cd apps/readest-app
 
@@ -78,7 +83,7 @@ for src in es fr de pt it ru; do
   node scripts/build-wordlens-data.mjs build-wikdict "$src" en "/tmp/ww-data/${src}_50k.txt" "/tmp/ww-data/$src-en.sqlite3" 20000 "/tmp/ww-data/lemmatization-$src.txt"
 done
 # en→X (English source): lemmatized automatically via en-en.json (built above)
-for tgt in es fr de pt ru; do
+for tgt in es fr de it pt ru; do
   node scripts/build-wordlens-data.mjs build-wikdict en "$tgt" /tmp/ww-data/en_50k.txt "/tmp/ww-data/en-$tgt.sqlite3" 20000
 done
 

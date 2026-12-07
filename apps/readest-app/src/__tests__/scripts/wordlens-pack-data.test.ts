@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { WordLensManifest } from '@/services/wordlens/glossPacks';
 import type { GlossIndexData } from '@/services/wordlens/types';
 
 // Validates the lemmatization in the COMMITTED Word Lens pack data (not just the
@@ -21,6 +22,7 @@ const EN_SOURCE_PAIRS = [
   'en-de',
   'en-es',
   'en-fr',
+  'en-it',
   'en-pt',
   'en-ru',
   'en-vi',
@@ -53,8 +55,41 @@ describe('Word Lens pack data — lemmatization invariants', () => {
         expect(entries['thickly']).toBeUndefined();
         expect(entries['thick']).toBeDefined();
       });
+
+      it('maps no word to the base a negative prefix or -less was peeled from (illegal ⇏ legal)', () => {
+        // A form shows its lemma's gloss, so these read as the opposite word.
+        const peeled = Object.entries(inflections).filter(
+          ([form, lemma]) =>
+            ['un', 'in', 'im', 'ir', 'il'].some((p) => form.startsWith(p + lemma)) ||
+            (form.startsWith(lemma) && form.slice(lemma.length).startsWith('less')),
+        );
+        expect(peeled).toEqual([]);
+      });
     });
   }
+
+  it('glosses the word, not an acronym spelled the same (pace ⇏ PACE)', () => {
+    // PACE = the Parliamentary Assembly of the Council of Europe.
+    const cases = [
+      ['en-it', /^(ritmo|passo)/, /Assemblea|APCE/],
+      ['en-es', /^(paso|ritmo)/, /Asemblea/],
+      ['en-de', /Tempo|Schritt/, /Versammlung/],
+      ['en-ru', /^(шаг|темп)/, /ПАСЕ/],
+    ] as const;
+    for (const [pair, word, acronym] of cases) {
+      const gloss = load(pair).entries['pace']?.g;
+      expect(gloss).toMatch(word);
+      expect(gloss).not.toMatch(acronym);
+    }
+  });
+
+  it('glosses an inflected form by its lemma over a weak own headword (tears → tear)', () => {
+    const { entries, inflections } = load('en-it');
+    const gloss = (w: string) => entries[w]?.g ?? entries[inflections[w] ?? '']?.g;
+    expect(gloss('tears')).toMatch(/^lacrima/);
+    expect(gloss('legs')).toMatch(/^gamba/);
+    expect(gloss('arms')).toMatch(/^braccio/);
+  });
 
   // Target-only languages: shipped as en→X, deliberately absent as X→en. vi needs a
   // segmenter (its words carry spaces inside them); hu is agglutinative, so its surface
@@ -69,6 +104,18 @@ describe('Word Lens pack data — lemmatization invariants', () => {
     expect(pairs).not.toContain(`${lang}-en`);
   });
 
+  it('ships a discoverable Italian pack with Italian glosses for English books', () => {
+    const manifest = JSON.parse(
+      readFileSync(resolve(DATA_DIR, 'manifest.json'), 'utf8'),
+    ) as WordLensManifest;
+    expect(manifest.packs).toContainEqual(
+      expect.objectContaining({ pair: 'en-it', source: 'en', target: 'it', file: 'en-it.json' }),
+    );
+    const { entries, inflections } = load('en-it');
+    expect(inflections['thickly']).toBe('thick');
+    expect(JSON.stringify(entries['thick'])).toMatch(/spesso|grosso|denso/);
+  });
+
   it('keeps the common noun "number" (not dropped as the comparative of "numb")', () => {
     for (const pair of ['en-en', 'en-zh'] as const) {
       const { entries, inflections } = load(pair);
@@ -78,13 +125,11 @@ describe('Word Lens pack data — lemmatization invariants', () => {
     }
   });
 
-  it('lemmatizes the negative -able derivation insufferable → suffer (translation overlap)', () => {
-    // Its English def never names "suffer" — validated by the shared Chinese 忍受.
+  it('glosses insufferable by its own entry, not by suffer', () => {
     for (const pair of ['en-en', 'en-zh'] as const) {
       const { entries, inflections } = load(pair);
-      expect(inflections['insufferable']).toBe('suffer');
-      expect(entries['insufferable']).toBeUndefined();
-      expect(entries['suffer']).toBeDefined();
+      expect(inflections['insufferable']).toBeUndefined();
+      expect(entries['insufferable']).toBeDefined();
     }
   });
 });
