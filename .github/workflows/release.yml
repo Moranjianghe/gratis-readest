@@ -494,21 +494,87 @@ jobs:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
           TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
+          set -euo pipefail
           cd apps/readest-app/
           rm -rf src-tauri/gen/android
           pnpm tauri android init
           pnpm tauri icon ../../data/icons/readest-book.png
           git checkout .
 
-          pushd src-tauri/gen/android
-          echo "keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}" > keystore.properties
-          echo "password=${{ secrets.ANDROID_KEY_PASSWORD }}" >> keystore.properties
-          base64 -d <<< "${{ secrets.ANDROID_KEY_BASE64 }}" > $RUNNER_TEMP/keystore.jks
-          echo "storeFile=$RUNNER_TEMP/keystore.jks" >> keystore.properties
+          keystore_file="$RUNNER_TEMP/keystore.jks"
+          printf '%s' "$ANDROID_KEY_BASE64" | base64 --decode > "$keystore_file"
+          unset ANDROID_KEY_BASE64
+          [[ -s "$keystore_file" ]] || { echo '::error::Decoded Android keystore is empty.'; exit 1; }
+          export ANDROID_KEYSTORE_PATH="$keystore_file"
 
+          # Validate both the JKS password and private-key password on the CI
+          # JDK before starting the long Android build.
+          if ! keytool -list -keystore "$keystore_file" -alias "$ANDROID_KEY_ALIAS" \
+              -storepass:env ANDROID_KEY_PASSWORD >/dev/null 2>&1; then
+            echo '::error::Android keystore password or alias validation failed.'
+            exit 1
+          fi
+          check_dir=$(mktemp -d "$RUNNER_TEMP/android-keystore-check.XXXXXX")
+          trap 'rm -rf -- "$check_dir"; unset CHECK_KEYSTORE_PASSWORD' EXIT
+          export CHECK_KEYSTORE_PASSWORD='temporary-ci-validation-only'
+          if ! keytool -importkeystore -noprompt \
+              -srckeystore "$keystore_file" -srcstoretype JKS \
+              -srcstorepass:env ANDROID_KEY_PASSWORD \
+              -srcalias "$ANDROID_KEY_ALIAS" \
+              -srckeypass:env ANDROID_KEY_PASSWORD \
+              -destkeystore "$check_dir/validation.p12" -deststoretype PKCS12 \
+              -deststorepass:env CHECK_KEYSTORE_PASSWORD \
+              -destkeypass:env CHECK_KEYSTORE_PASSWORD >/dev/null 2>&1; then
+            echo '::error::Android private-key password validation failed.'
+            exit 1
+          fi
+          rm -rf -- "$check_dir"
+          trap - EXIT
+          unset CHECK_KEYSTORE_PASSWORD
+
+          pushd src-tauri/gen/android
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          function escapeJavaProperty(value) {
+            let escaped = '';
+            for (let index = 0; index < value.length; index += 1) {
+              const char = value[index];
+              const code = value.charCodeAt(index);
+              if (char === '\\') escaped += '\\\\';
+              else if (char === '\t') escaped += '\\t';
+              else if (char === '\n') escaped += '\\n';
+              else if (char === '\r') escaped += '\\r';
+              else if (char === '\f') escaped += '\\f';
+              else if (char === ' ' && index === 0) escaped += '\\ ';
+              else if ('=:#!'.includes(char)) escaped += `\\${char}`;
+              else if (code < 0x20 || code > 0x7e) escaped += `\\u${code.toString(16).padStart(4, '0')}`;
+              else escaped += char;
+            }
+            return escaped;
+          }
+
+          const properties = [
+            ['keyAlias', process.env.ANDROID_KEY_ALIAS],
+            ['password', process.env.ANDROID_KEY_PASSWORD],
+            ['storeFile', process.env.ANDROID_KEYSTORE_PATH],
+          ];
+          if (properties.some(([, value]) => typeof value !== 'string' || value.length === 0)) {
+            throw new Error('Android signing configuration is incomplete.');
+          }
+          const contents = properties
+            .map(([key, value]) => `${key}=${escapeJavaProperty(value)}`)
+            .join('\n') + '\n';
+          fs.writeFileSync('keystore.properties', contents, { mode: 0o600 });
+          NODE
+          chmod 600 keystore.properties
           popd
+
           version=${{ needs.get-release.outputs.release_version }}
           apk=Readest_${version}_${{ matrix.config.arch }}.apk
           pnpm tauri android build ${{ matrix.config.android_args }}
