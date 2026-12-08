@@ -381,6 +381,39 @@ fi
         self.assertNotIn('release upload', calls)
         self.assertNotIn('api --method POST', calls)
 
+    def test_final_validation_accepts_actual_windows_installer_names(self):
+        _, existing_assets, android_assets, _ = self.resume_release()
+        assets = existing_assets + android_assets + ['release-notes.json']
+        keys = [
+            'android-arm64', 'android-armv7', 'android-legacy', 'android-universal',
+            'windows-x86_64', 'windows-aarch64', 'windows-x86_64-portable',
+            'windows-aarch64-portable', 'linux-x86_64-appimage', 'linux-aarch64-appimage',
+        ]
+        manifest = {'version': '0.12.26', 'platforms': {
+            key: {'url': 'https://example.invalid/asset', 'signature': 'signature'} for key in keys
+        }}
+        self.mock('gh', '''#!/bin/sh
+case "$1" in
+  release) printf '%s\\n' "$MANIFEST" > latest.json ;;
+  api) printf '%s\\n' "$ASSET_NAMES" ;;
+  *) exit 1 ;;
+esac
+''')
+        section = WORKFLOW.read_text().split('      - name: verify draft assets and updater manifest\n', 1)[1]
+        script = textwrap.dedent(section.split('        run: |\n', 1)[1].split('\n      - name: publish validated release', 1)[0])
+        env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}',
+               'GITHUB_REPOSITORY': 'owner/repo', 'RELEASE_ID': '471808956',
+               'RELEASE_TAG': 'gratis-v0.12.26', 'RELEASE_VERSION': '0.12.26',
+               'MANIFEST': json.dumps(manifest), 'ASSET_NAMES': '\n'.join(assets)}
+        result = subprocess.run(['bash', '-c', script], cwd=self.root, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for missing in ('Gratis.Readest_0.12.26_x64-setup.exe', 'Gratis.Readest_0.12.26_arm64-setup.exe.sig'):
+            with self.subTest(missing=missing):
+                env['ASSET_NAMES'] = '\n'.join(name for name in assets if name != missing)
+                result = subprocess.run(['bash', '-c', script], cwd=self.root, env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'missing release asset: {missing}', result.stdout)
+
     def test_changed_tag_stops_before_publication(self):
         section = WORKFLOW.read_text().split('      - name: publish validated release\n', 1)[1]
         script = textwrap.dedent(section.split('        run: |\n', 1)[1].split('\n  upload-to-r2:', 1)[0])
