@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '30 23 * * *'
   workflow_dispatch:
+    inputs:
+      android_only_resume:
+        description: 'Resume only the Android builds for the existing gratis-v0.12.26 draft'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -27,6 +33,8 @@ jobs:
       release_note: ${{ steps.prepare.outputs.release_note }}
       release_version: ${{ steps.prepare.outputs.release_version }}
       source_sha: ${{ steps.prepare.outputs.source_sha }}
+      android_only_resume: ${{ steps.prepare.outputs.android_only_resume }}
+      build_matrix: ${{ steps.prepare.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,9 +52,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_CREATE_TOKEN: ${{ secrets.UPSTREAM_SYNC_PAT }}
+          ANDROID_ONLY_RESUME: ${{ inputs.android_only_resume }}
         shell: bash
         run: |
           set -euo pipefail
+          android_only_resume=${ANDROID_ONLY_RESUME:-false}
+          [[ "$android_only_resume" == true || "$android_only_resume" == false ]] || { echo '::error::Invalid Android-only recovery input.'; exit 1; }
+          if [ "$android_only_resume" = true ] && { [ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch ] || [ "${GITHUB_REF:-}" != refs/heads/main ]; }; then
+            echo '::error::Android-only recovery is allowed only from workflow_dispatch on main.'
+            exit 1
+          fi
+
           upstream_release=$(gh api repos/readest/readest/releases/latest)
           upstream_tag=$(jq -r '.tag_name' <<<"$upstream_release")
           [[ "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::unsupported upstream tag: $upstream_tag"; exit 1; }
@@ -75,7 +91,9 @@ jobs:
           [ "$match_count" -le 1 ] || { echo '::error::Multiple releases use the target tag.'; exit 1; }
           existing=$(jq -c 'first // empty' <<<"$matches")
           if [ -n "$existing" ]; then
-            if [ "$(jq -r '.draft' <<<"$existing")" = false ]; then
+            draft_state=$(jq -r 'if (.draft | type) == "boolean" then .draft else empty end' <<<"$existing")
+            [[ "$draft_state" == true || "$draft_state" == false ]] || { echo '::error::Release has an invalid draft state.'; exit 1; }
+            if [ "$draft_state" = false ]; then
               echo "Release $release_tag is already published."
               echo 'release_ready=false' >> "$GITHUB_OUTPUT"
               exit 0
@@ -83,21 +101,75 @@ jobs:
             release_id=$(jq -er '.id | numbers' <<<"$existing")
             assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/$release_id/assets?per_page=100" --paginate --slurp)
             asset_count=$(jq '[.[][]] | length' <<<"$assets")
-            if [ "$asset_count" -ne 0 ]; then
+            if [ "$android_only_resume" = true ]; then
+              expected_release_id=471808956
+              expected_tag=gratis-v0.12.26
+              expected_source_sha=4e516dd3c7d38b9cd115c161717113f3c0673352
+              [ "$release_id" = "$expected_release_id" ] && [ "$release_tag" = "$expected_tag" ] && [ "$version" = 0.12.26 ] \
+                || { echo '::error::Android-only recovery target does not match the approved 0.12.26 draft.'; exit 1; }
+              source_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/$release_tag" --jq .sha)
+              [ "$source_sha" = "$expected_source_sha" ] || { echo '::error::Android-only recovery tag SHA changed.'; exit 1; }
+              tagged_version=$(git show "$source_sha:apps/readest-app/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).version))')
+              [ "$tagged_version" = "$version" ] || { echo '::error::Draft tag version does not match the upstream release.'; exit 1; }
+              git merge-base --is-ancestor "$upstream_sha" "$source_sha" || { echo '::error::Draft tag does not contain the upstream release commit.'; exit 1; }
+              git merge-base --is-ancestor "$source_sha" "$main_sha" || { echo '::error::Draft tag is not an ancestor of current main.'; exit 1; }
+              bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
+
+              expected_assets=(
+                "gratis-readest-${version}-11.1-x86_64.pkg.tar.zst"
+                "Gratis.Readest-${version}-1.aarch64.rpm" "Gratis.Readest-${version}-1.aarch64.rpm.sig"
+                "Gratis.Readest-${version}-1.x86_64.rpm" "Gratis.Readest-${version}-1.x86_64.rpm.sig"
+                "Gratis.Readest_${version}_aarch64.AppImage" "Gratis.Readest_${version}_aarch64.AppImage.sig"
+                "Gratis.Readest_${version}_amd64.AppImage" "Gratis.Readest_${version}_amd64.AppImage.sig"
+                "Gratis.Readest_${version}_amd64.deb" "Gratis.Readest_${version}_amd64.deb.sig"
+                "Gratis.Readest_${version}_arm64.deb" "Gratis.Readest_${version}_arm64.deb.sig"
+                "Gratis.Readest_${version}_arm64-setup.exe" "Gratis.Readest_${version}_arm64-setup.exe.sig"
+                "Gratis.Readest_${version}_x64-setup.exe" "Gratis.Readest_${version}_x64-setup.exe.sig"
+                "Readest-${version}-1.koplugin.zip"
+                "Readest-${version}.calibre-plugin.zip"
+                "Readest-${version}.crosspoint-plugin.zip"
+                "Readest_${version}_arm64-portable.exe" "Readest_${version}_arm64-portable.exe.sig"
+                "Readest_${version}_x64-portable.exe" "Readest_${version}_x64-portable.exe.sig"
+                latest.json send-to-readest-0.2.1.zip
+              )
+              mapfile -t current_assets < <(jq -r '[.[][] | .name] | sort[]' <<<"$assets")
+              for expected_asset in "${expected_assets[@]}"; do
+                printf '%s\n' "${current_assets[@]}" | grep -Fxq -- "$expected_asset" \
+                  || { echo "::error::Android-only recovery is missing existing asset: $expected_asset"; exit 1; }
+              done
+              for current_asset in "${current_assets[@]}"; do
+                if printf '%s\n' "${expected_assets[@]}" | grep -Fxq -- "$current_asset"; then continue; fi
+                case "$current_asset" in
+                  release-notes.json|"Readest_${version}_arm64.apk"|"Readest_${version}_arm64.apk.sig"|"Readest_${version}_armv7.apk"|"Readest_${version}_armv7.apk.sig"|"Readest_${version}_legacy.apk"|"Readest_${version}_legacy.apk.sig") ;;
+                  *) echo "::error::Android-only recovery found unexpected existing asset: $current_asset"; exit 1 ;;
+                esac
+              done
+              for arch in arm64 armv7 legacy; do
+                apk="Readest_${version}_${arch}.apk"
+                has_apk=$(printf '%s\n' "${current_assets[@]}" | grep -Fxq -- "$apk" && echo true || echo false)
+                has_sig=$(printf '%s\n' "${current_assets[@]}" | grep -Fxq -- "$apk.sig" && echo true || echo false)
+                [ "$has_apk" = "$has_sig" ] || { echo "::error::Android-only recovery found an incomplete APK/signature pair for $arch."; exit 1; }
+              done
+            elif [ "$asset_count" -ne 0 ]; then
               echo "::warning::Draft $release_tag already has assets; stopping without overwriting them."
               echo 'release_ready=false' >> "$GITHUB_OUTPUT"
               exit 0
+            else
+              source_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/$release_tag" --jq .sha)
+              tagged_version=$(git show "$source_sha:apps/readest-app/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).version))')
+              [ "$tagged_version" = "$version" ] || { echo '::error::Draft tag version does not match the upstream release.'; exit 1; }
+              git merge-base --is-ancestor "$upstream_sha" "$source_sha" || { echo '::error::Draft tag does not contain the upstream release commit.'; exit 1; }
+              git merge-base --is-ancestor "$source_sha" "$main_sha" || { echo '::error::Draft tag is not an ancestor of current main.'; exit 1; }
+              bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
             fi
-            source_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/$release_tag" --jq .sha)
-            tagged_version=$(git show "$source_sha:apps/readest-app/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).version))')
-            [ "$tagged_version" = "$version" ] || { echo '::error::Draft tag version does not match the upstream release.'; exit 1; }
-            git merge-base --is-ancestor "$upstream_sha" "$source_sha" || { echo '::error::Draft tag does not contain the upstream release commit.'; exit 1; }
-            git merge-base --is-ancestor "$source_sha" "$main_sha" || { echo '::error::Draft tag is not an ancestor of current main.'; exit 1; }
-            bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
             release_url=$(jq -er '.html_url | strings' <<<"$existing")
             release_title=$(jq -er '.name | strings' <<<"$existing")
             release_note=$(jq -r '.body // ""' <<<"$existing")
           else
+            if [ "$android_only_resume" = true ]; then
+              echo '::error::Android-only recovery requires the existing 0.12.26 draft; refusing to create a release.'
+              exit 1
+            fi
             tag_state=$(bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha")
             if [ "$tag_state" = missing ]; then
               [ -n "${RELEASE_CREATE_TOKEN:-}" ] || { echo '::error::Set the UPSTREAM_SYNC_PAT repository secret to create workflow-associated release tags.'; exit 1; }
@@ -114,11 +186,21 @@ jobs:
             release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$release_tag" --jq .id)
           fi
 
-          jq -n --arg version "$version" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            '{version:$version,pub_date:$pub_date,notes:"Gratis Readest release",platforms:{}}' > latest.json
-          gh release upload "$release_tag" latest.json
+          if [ "$android_only_resume" != true ]; then
+            jq -n --arg version "$version" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{version:$version,pub_date:$pub_date,notes:"Gratis Readest release",platforms:{}}' > latest.json
+            gh release upload "$release_tag" latest.json
+          fi
 
-          echo "release_ready=true" >> "$GITHUB_OUTPUT"
+          if [ "$android_only_resume" = true ]; then
+            build_matrix='[{"os":"ubuntu-latest","release":"android","arch":"arm64","rust_target":"aarch64-linux-android","android_args":"-t aarch64"},{"os":"ubuntu-latest","release":"android","arch":"armv7","rust_target":"armv7-linux-androideabi","android_args":"-t armv7"},{"os":"ubuntu-latest","release":"android","arch":"legacy","rust_target":"i686-linux-android,x86_64-linux-android","android_args":"-t i686 -t x86_64"}]'
+          else
+            build_matrix='[{"os":"ubuntu-latest","release":"android","arch":"arm64","rust_target":"aarch64-linux-android","android_args":"-t aarch64"},{"os":"ubuntu-latest","release":"android","arch":"armv7","rust_target":"armv7-linux-androideabi","android_args":"-t armv7"},{"os":"ubuntu-latest","release":"android","arch":"legacy","rust_target":"i686-linux-android,x86_64-linux-android","android_args":"-t i686 -t x86_64"},{"os":"ubuntu-22.04","release":"linux","arch":"x86_64","rust_target":"x86_64-unknown-linux-gnu"},{"os":"ubuntu-22.04-arm","release":"linux","arch":"aarch64","rust_target":"aarch64-unknown-linux-gnu"},{"os":"windows-latest","release":"windows","arch":"x86_64","rust_target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles nsis"},{"os":"windows-latest","release":"windows","arch":"aarch64","rust_target":"aarch64-pc-windows-msvc","args":"--target aarch64-pc-windows-msvc --bundles nsis"}]'
+          fi
+
+          echo 'release_ready=true' >> "$GITHUB_OUTPUT"
+          echo "android_only_resume=$android_only_resume" >> "$GITHUB_OUTPUT"
+          echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
           echo "release_title=$release_title" >> "$GITHUB_OUTPUT"
@@ -134,7 +216,7 @@ jobs:
 
   build-koreader-plugin:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true'
+    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -184,7 +266,7 @@ jobs:
 
   build-calibre-plugin:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true'
+    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -215,7 +297,7 @@ jobs:
 
   build-crosspoint-plugin:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true'
+    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -255,7 +337,7 @@ jobs:
 
   build-browser-extension:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true'
+    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -301,42 +383,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config:
-          # One APK per ABI group; `arch` names the APK and its updater key
-          # (android-<arch>, see src/helpers/updater.ts::getAndroidPlatformKey).
-          - os: ubuntu-latest
-            release: android
-            arch: arm64
-            rust_target: aarch64-linux-android
-            android_args: '-t aarch64'
-          - os: ubuntu-latest
-            release: android
-            arch: armv7
-            rust_target: armv7-linux-androideabi
-            android_args: '-t armv7'
-          - os: ubuntu-latest
-            release: android
-            arch: legacy
-            rust_target: i686-linux-android,x86_64-linux-android
-            android_args: '-t i686 -t x86_64'
-          - os: ubuntu-22.04
-            release: linux
-            arch: x86_64
-            rust_target: x86_64-unknown-linux-gnu
-          - os: ubuntu-22.04-arm
-            release: linux
-            arch: aarch64
-            rust_target: aarch64-unknown-linux-gnu
-          - os: windows-latest
-            release: windows
-            arch: x86_64
-            rust_target: x86_64-pc-windows-msvc
-            args: '--target x86_64-pc-windows-msvc --bundles nsis'
-          - os: windows-latest
-            release: windows
-            arch: aarch64
-            rust_target: aarch64-pc-windows-msvc
-            args: '--target aarch64-pc-windows-msvc --bundles nsis'
+        config: ${{ fromJSON(needs.get-release.outputs.build_matrix) }}
 
     runs-on: ${{ matrix.config.os }}
     # Leave room for setup and signing after the long Android builds.
@@ -838,7 +885,26 @@ jobs:
       - build-browser-extension
       - build-tauri
       - update-android-latest-json
-    if: needs.get-release.outputs.release_ready == 'true'
+    if: >-
+      !cancelled() &&
+      needs.get-release.outputs.release_ready == 'true' &&
+      needs.build-tauri.result == 'success' &&
+      needs.update-android-latest-json.result == 'success' &&
+      (
+        (
+          needs.get-release.outputs.android_only_resume == 'true' &&
+          needs.build-koreader-plugin.result == 'skipped' &&
+          needs.build-calibre-plugin.result == 'skipped' &&
+          needs.build-crosspoint-plugin.result == 'skipped' &&
+          needs.build-browser-extension.result == 'skipped'
+        ) || (
+          needs.get-release.outputs.android_only_resume != 'true' &&
+          needs.build-koreader-plugin.result == 'success' &&
+          needs.build-calibre-plugin.result == 'success' &&
+          needs.build-crosspoint-plugin.result == 'success' &&
+          needs.build-browser-extension.result == 'success'
+        )
+      )
     permissions:
       contents: write
     runs-on: ubuntu-latest
