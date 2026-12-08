@@ -954,8 +954,8 @@ jobs:
             require_asset "Readest_${RELEASE_VERSION}_${arch}.apk.sig"
           done
           for arch in x64 arm64; do
-            require_asset "Gratis Readest_${RELEASE_VERSION}_${arch}-setup.exe"
-            require_asset "Gratis Readest_${RELEASE_VERSION}_${arch}-setup.exe.sig"
+            require_asset "Gratis.Readest_${RELEASE_VERSION}_${arch}-setup.exe"
+            require_asset "Gratis.Readest_${RELEASE_VERSION}_${arch}-setup.exe.sig"
             require_asset "Readest_${RELEASE_VERSION}_${arch}-portable.exe"
             require_asset "Readest_${RELEASE_VERSION}_${arch}-portable.exe.sig"
           done
