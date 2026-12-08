@@ -45,7 +45,7 @@ if [ "$1" = '-p' ]; then printf '%s\\n' "$CURRENT_VERSION"; else cat >/dev/null;
         self.mock('gh', '''#!/bin/sh
 printf '%s\\n' "$*" >> "$CALL_LOG"
 case "$*" in
-  "api repos/readest/readest/releases/latest") printf '{"tag_name":"v1.2.3"}\\n' ;;
+  "api repos/readest/readest/releases/latest") printf '{"tag_name":"%s"}\\n' "${UPSTREAM_TAG:-v1.2.3}" ;;
   "api repos/owner/repo/releases?per_page=100 --paginate --slurp") printf '%s\\n' "$RELEASES" ;;
   "api repos/owner/repo/releases/"*"/assets?per_page=100 --paginate --slurp")
     [ "${ASSET_LOOKUP_FAIL:-0}" = 0 ] || exit 1
@@ -90,12 +90,192 @@ fi
                'RELEASE_CREATE_TOKEN': 'release-token',
                'GITHUB_OUTPUT': str(self.root / 'output'), 'CALL_LOG': str(self.log),
                'SOURCE_SHA': SHA, 'MAIN_SHA': SHA, 'UPSTREAM_SHA': SHA, 'TAG_SHA': SHA,
-               'CURRENT_VERSION': '1.2.3', 'TAG_VERSION': '1.2.3', 'ASSETS': '[[]]',
+               'CURRENT_VERSION': '1.2.3', 'TAG_VERSION': '1.2.3', 'UPSTREAM_TAG': 'v1.2.3', 'ASSETS': '[[]]',
                'RELEASE_TAG': 'gratis-v1.2.3',
                'HTTP_STATUS': status, 'RESPONSE': response,
-               'RELEASES': releases, 'REF_CREATED': str(self.root / 'ref-created'), **extra}
+               'RELEASES': releases, 'REF_CREATED': str(self.root / 'ref-created'),
+               'ANDROID_ONLY_RESUME': 'false', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+               'GITHUB_REF': 'refs/heads/main', **extra}
         result = subprocess.run(['bash', '-c', script or self.script], cwd=self.root, env=env, text=True, capture_output=True)
         return result, self.log.read_text() if self.log.exists() else ''
+
+    def resume_release(self, **overrides):
+        release = {
+            'id': 471808956,
+            'tag_name': 'gratis-v0.12.26',
+            'draft': True,
+            'name': 'Gratis Readest 0.12.26',
+            'html_url': 'https://example.invalid/draft',
+            'body': 'Existing draft',
+        }
+        assets = [
+            'gratis-readest-0.12.26-11.1-x86_64.pkg.tar.zst',
+            'Gratis.Readest-0.12.26-1.aarch64.rpm', 'Gratis.Readest-0.12.26-1.aarch64.rpm.sig',
+            'Gratis.Readest-0.12.26-1.x86_64.rpm', 'Gratis.Readest-0.12.26-1.x86_64.rpm.sig',
+            'Gratis.Readest_0.12.26_aarch64.AppImage', 'Gratis.Readest_0.12.26_aarch64.AppImage.sig',
+            'Gratis.Readest_0.12.26_amd64.AppImage', 'Gratis.Readest_0.12.26_amd64.AppImage.sig',
+            'Gratis.Readest_0.12.26_amd64.deb', 'Gratis.Readest_0.12.26_amd64.deb.sig',
+            'Gratis.Readest_0.12.26_arm64.deb', 'Gratis.Readest_0.12.26_arm64.deb.sig',
+            'Gratis.Readest_0.12.26_arm64-setup.exe', 'Gratis.Readest_0.12.26_arm64-setup.exe.sig',
+            'Gratis.Readest_0.12.26_x64-setup.exe', 'Gratis.Readest_0.12.26_x64-setup.exe.sig',
+            'Readest-0.12.26-1.koplugin.zip',
+            'Readest-0.12.26.calibre-plugin.zip',
+            'Readest-0.12.26.crosspoint-plugin.zip',
+            'Readest_0.12.26_arm64-portable.exe', 'Readest_0.12.26_arm64-portable.exe.sig',
+            'Readest_0.12.26_x64-portable.exe', 'Readest_0.12.26_x64-portable.exe.sig',
+            'latest.json', 'send-to-readest-0.2.1.zip',
+        ]
+        android_assets = [
+            f'Readest_0.12.26_{arch}.apk{suffix}'
+            for arch in ('arm64', 'armv7', 'legacy')
+            for suffix in ('', '.sig')
+        ]
+        return release, assets, android_assets, {
+            'ANDROID_ONLY_RESUME': 'true',
+            'UPSTREAM_TAG': 'v0.12.26',
+            'CURRENT_VERSION': '0.12.26',
+            'TAG_VERSION': '0.12.26',
+            'RELEASE_TAG': 'gratis-v0.12.26',
+            'TAG_SHA': '4e516dd3c7d38b9cd115c161717113f3c0673352',
+            'SOURCE_SHA': '4e516dd3c7d38b9cd115c161717113f3c0673352',
+            'UPSTREAM_SHA': 'd' * 40,
+            'MAIN_SHA': 'c' * 40,
+            'ASSETS': json.dumps([[{'name': name} for name in assets]]),
+            'RELEASES': json.dumps([[release]]),
+            **overrides,
+        }
+
+    def output_values(self):
+        return dict(line.split('=', 1) for line in (self.root / 'output').read_text().splitlines() if '=' in line)
+
+    def test_android_only_resume_reuses_populated_draft_and_selects_android_matrix(self):
+        _, existing_assets, android_assets, env = self.resume_release()
+        env['ASSETS'] = json.dumps([[{'name': name} for name in existing_assets + android_assets[:2]]])
+        sha = env['TAG_SHA']
+        tag_ref = json.dumps({'ref': 'refs/tags/gratis-v0.12.26',
+                              'object': {'type': 'commit', 'sha': sha}})
+        result, calls = self.run_prepare(status='200', response=tag_ref, **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = self.output_values()
+        self.assertEqual(output['release_ready'], 'true')
+        self.assertEqual(output['android_only_resume'], 'true')
+        self.assertEqual(output['release_id'], '471808956')
+        self.assertEqual(output['source_sha'], sha)
+        matrix = json.loads(output['build_matrix'])
+        self.assertEqual([item['arch'] for item in matrix], ['arm64', 'armv7', 'legacy'])
+        self.assertTrue(all(item['release'] == 'android' for item in matrix))
+        self.assertNotIn('release upload', calls)
+        self.assertNotIn('release create', calls)
+        self.assertNotIn('api --method POST', calls)
+
+    def test_normal_release_keeps_full_matrix(self):
+        result, _ = self.run_prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        matrix = json.loads(self.output_values()['build_matrix'])
+        self.assertEqual(len(matrix), 7)
+        self.assertEqual(sum(item['release'] == 'android' for item in matrix), 3)
+
+    def test_android_only_resume_rejects_non_main_or_non_dispatch_run(self):
+        for extra in ({'GITHUB_REF': 'refs/heads/automation/mainline'},
+                      {'GITHUB_EVENT_NAME': 'schedule'}):
+            with self.subTest(extra=extra):
+                env = self.resume_release()[3]
+                env.update(extra)
+                result, calls = self.run_prepare(**env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('release create', calls)
+                self.assertNotIn('release upload', calls)
+
+    def test_android_only_resume_rejects_wrong_draft_id_or_missing_draft(self):
+        for release_override in (
+            {'id': 42},
+            None,
+        ):
+            with self.subTest(release_override=release_override):
+                release, _, _, env = self.resume_release()
+                if release_override is None:
+                    env['RELEASES'] = '[[]]'
+                else:
+                    env['RELEASES'] = json.dumps([[{**release, **release_override}]])
+                tag_ref = json.dumps({'ref': 'refs/tags/gratis-v0.12.26',
+                                      'object': {'type': 'commit', 'sha': env['TAG_SHA']}})
+                result, calls = self.run_prepare(status='200', response=tag_ref, **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('release create', calls)
+                self.assertNotIn('release upload', calls)
+                self.assertNotIn('api --method POST', calls)
+
+    def test_android_only_resume_rejects_wrong_tag(self):
+        _, _, _, env = self.resume_release(RELEASE_TAG='gratis-v0.12.25')
+        result, calls = self.run_prepare(**env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('release create', calls)
+        self.assertNotIn('release upload', calls)
+        self.assertNotIn('api --method POST', calls)
+
+    def test_android_only_resume_rejects_wrong_tag_sha_or_version(self):
+        for override in ({'TAG_SHA': 'b' * 40}, {'TAG_VERSION': '0.12.25'}):
+            with self.subTest(override=override):
+                _, _, _, env = self.resume_release(**override)
+                tag_ref = json.dumps({'ref': 'refs/tags/gratis-v0.12.26',
+                                      'object': {'type': 'commit', 'sha': env['TAG_SHA']}})
+                result, calls = self.run_prepare(status='200', response=tag_ref, **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('release create', calls)
+                self.assertNotIn('release upload', calls)
+
+    def test_android_only_resume_rejects_wrong_ancestry(self):
+        for override in ({'UPSTREAM_IS_TAG_ANCESTOR': '0'}, {'TAG_IS_MAIN_ANCESTOR': '0'}):
+            with self.subTest(override=override):
+                _, _, _, env = self.resume_release(**override)
+                tag_ref = json.dumps({'ref': 'refs/tags/gratis-v0.12.26',
+                                      'object': {'type': 'commit', 'sha': env['TAG_SHA']}})
+                result, calls = self.run_prepare(status='200', response=tag_ref, **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('release create', calls)
+                self.assertNotIn('release upload', calls)
+
+    def test_android_only_resume_rejects_missing_or_unexpected_assets(self):
+        release, assets, android_assets, env = self.resume_release()
+        for names in (assets[:-1], assets + ['unexpected.zip'], assets + [android_assets[0]]):
+            with self.subTest(asset_count=len(names)):
+                self.log.unlink(missing_ok=True)
+                current = dict(env)
+                current['RELEASES'] = json.dumps([[release]])
+                current['ASSETS'] = json.dumps([[{'name': name} for name in names]])
+                sha = current['TAG_SHA']
+                tag_ref = json.dumps({'ref': 'refs/tags/gratis-v0.12.26',
+                                      'object': {'type': 'commit', 'sha': sha}})
+                result, calls = self.run_prepare(status='200', response=tag_ref, **current)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('release upload', calls)
+                self.assertNotIn('release create', calls)
+
+    def test_android_only_resume_asset_lookup_error_fails_closed(self):
+        _, _, _, env = self.resume_release(ASSET_LOOKUP_FAIL='1')
+        result, calls = self.run_prepare(**env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('release upload', calls)
+        self.assertNotIn('release create', calls)
+
+    def test_published_release_is_not_resumed(self):
+        release, _, _, env = self.resume_release()
+        env['RELEASES'] = json.dumps([[{**release, 'draft': False}]])
+        result, calls = self.run_prepare(**env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.output_values()['release_ready'], 'false')
+        self.assertNotIn('release upload', calls)
+        self.assertNotIn('release create', calls)
+
+    def test_release_with_missing_draft_state_fails_closed(self):
+        release, _, _, env = self.resume_release()
+        release.pop('draft')
+        env['RELEASES'] = json.dumps([[release]])
+        result, calls = self.run_prepare(**env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('/assets?', calls)
+        self.assertNotIn('release upload', calls)
+        self.assertNotIn('release create', calls)
 
     def test_missing_tag_is_created_before_draft(self):
         result, calls = self.run_prepare()
