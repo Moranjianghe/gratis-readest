@@ -28,6 +28,10 @@ const EN_SOURCE_PAIRS = [
   'en-vi',
   'en-hu',
   'en-ar',
+  'en-ja',
+  'en-pl',
+  'en-tr',
+  'en-nl',
 ] as const;
 
 describe('Word Lens pack data — lemmatization invariants', () => {
@@ -91,6 +95,14 @@ describe('Word Lens pack data — lemmatization invariants', () => {
     expect(gloss('arms')).toMatch(/^braccio/);
   });
 
+  it('keeps a derived word’s own gloss over its base’s (nicely ⇏ Nice, poorly ⇏ poor)', () => {
+    expect(load('en-it').entries['nicely']?.g).toMatch(/^bellamente/);
+    expect(load('en-es').entries['poorly']?.g).toMatch(/^mal/);
+    expect(load('en-fr').entries['privately']?.g).toMatch(/^en privé/);
+    expect(load('en-nl').entries['likely']?.g).toMatch(/^waarschijnlijk/);
+    expect(load('en-pl').entries['backwards']?.g).toMatch(/^do tyłu/);
+  });
+
   // Target-only languages: shipped as en→X, deliberately absent as X→en. vi needs a
   // segmenter (its words carry spaces inside them); hu is agglutinative, so its surface
   // forms would need a lemmatizer we have no list for; ar book text is unvocalized and
@@ -116,6 +128,31 @@ describe('Word Lens pack data — lemmatization invariants', () => {
     expect(JSON.stringify(entries['thick'])).toMatch(/spesso|grosso|denso/);
   });
 
+  it.each([
+    ['ja', /厚い/, /^涙/, /^違法/],
+    ['pl', /gruby|gęsty/, /^łza/, /^nielegalny/],
+    ['tr', /kalın/, /^gözyaşı/, /^yasa dışı/],
+    ['nl', /dik/, /^traan/, /^illegaal/],
+  ] as const)('ships a discoverable en→%s pack with glosses in that language', (lang, thick, tears, illegal) => {
+    const manifest = JSON.parse(
+      readFileSync(resolve(DATA_DIR, 'manifest.json'), 'utf8'),
+    ) as WordLensManifest;
+    expect(manifest.packs).toContainEqual(
+      expect.objectContaining({
+        pair: `en-${lang}`,
+        source: 'en',
+        target: lang,
+        file: `en-${lang}.json`,
+      }),
+    );
+    const { entries, inflections } = load(`en-${lang}`);
+    const gloss = (w: string) => entries[w]?.g ?? entries[inflections[w] ?? '']?.g;
+    expect(inflections['thickly']).toBe('thick');
+    expect(gloss('thick')).toMatch(thick);
+    expect(gloss('tears')).toMatch(tears);
+    expect(gloss('illegal')).toMatch(illegal);
+  });
+
   it('keeps the common noun "number" (not dropped as the comparative of "numb")', () => {
     for (const pair of ['en-en', 'en-zh'] as const) {
       const { entries, inflections } = load(pair);
@@ -131,5 +168,53 @@ describe('Word Lens pack data — lemmatization invariants', () => {
       expect(inflections['insufferable']).toBeUndefined();
       expect(entries['insufferable']).toBeDefined();
     }
+  });
+
+  it('never links a word to an unrelated one (bored ⇏ bear, harness ⇏ hay, forward ⇏ for)', () => {
+    const wrong = {
+      bored: 'bear',
+      wounded: 'wind',
+      founded: 'find',
+      roses: 'rise',
+      strangers: 'strange',
+      harness: 'hay',
+      chilly: 'chile',
+      only: 'one',
+      forward: 'for',
+      portable: 'port',
+    };
+    for (const pair of EN_SOURCE_PAIRS) {
+      const { inflections } = load(pair);
+      for (const [word, other] of Object.entries(wrong)) expect(inflections[word]).not.toBe(other);
+    }
+    const zh = load('en-zh');
+    expect(zh.entries['bored']?.g).toMatch(/^无聊/);
+    expect(zh.inflections['harnessed']).toBe('harness');
+  });
+
+  it('shows no Wiktionary link markup in any gloss (cash ⇏ "[[наличный")', () => {
+    const manifest = JSON.parse(
+      readFileSync(resolve(DATA_DIR, 'manifest.json'), 'utf8'),
+    ) as WordLensManifest;
+    for (const { pair } of manifest.packs) {
+      const marked = Object.entries(load(pair).entries).filter(([, e]) => /\[\[|\]\]/.test(e.g));
+      expect(marked.map(([w]) => `${pair}:${w}`)).toEqual([]);
+    }
+    expect(load('en-ru').entries['cash']?.g).toBe('нал；нали́чные де́ньги');
+  });
+
+  it('never glosses a negated word with its base’s meaning (unbelievable ⇏ 信じる)', () => {
+    const ja = load('en-ja');
+    for (const word of [
+      'unbelievable',
+      'unimportant',
+      'unforgivable',
+      'inconsiderate',
+      'undesirable',
+    ]) {
+      expect(ja.entries[word]).toBeUndefined();
+    }
+    expect(ja.entries['inaudible']?.g).toBe('不可聴；静か');
+    expect(load('en-fr').entries['unarmed']).toBeUndefined(); // was "arme；armé"
   });
 });

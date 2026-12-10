@@ -1,15 +1,16 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Lexer } from 'marked';
 import { MdFormatBold, MdFormatListBulleted, MdFormatUnderlined } from 'react-icons/md';
 import { parseNoteMarkdown } from '../../utils/noteMarkdown';
 import { PiCaretDown, PiNotePencil } from 'react-icons/pi';
 import { getDirFromUILanguage } from '@/utils/rtl';
 import { openExternalUrl } from '@/utils/open';
-import TextEditor, { TextEditorRef } from '@/components/TextEditor';
+import type { TextEditorRef } from '@/components/TextEditor';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useNotebookDocumentStore } from '@/store/notebookDocumentStore';
 import { BookNote } from '@/types/book';
 import { flushNotebookDocument } from '../../hooks/useNotebookDocumentCoordinator';
+import NotebookMarkdownEditor from './NotebookMarkdownEditor';
 
 interface NotebookEditorProps {
   bookKey: string;
@@ -38,6 +39,15 @@ const NotebookEditor: React.FC<NotebookEditorProps> = ({
     () => (preview ? parseNoteMarkdown(content) : ''),
     [preview, content],
   );
+  // Text replaced from outside the editor (a sync from another device,
+  // Recover draft, Discard) has to reach it, or the next keystroke saves the
+  // old text over it. Typing already matches, and a composition is left alone.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (editor && !composingRef.current && editor.getValue() !== content) {
+      editor.setValue(content);
+    }
+  }, [content]);
 
   if (!session) return null;
 
@@ -266,7 +276,7 @@ const NotebookEditor: React.FC<NotebookEditorProps> = ({
             dangerouslySetInnerHTML={{ __html: previewHtml }}
           />
         )}
-        <TextEditor
+        <NotebookMarkdownEditor
           ref={editorRef}
           value={session.content}
           onChange={(value) => {
@@ -284,14 +294,7 @@ const NotebookEditor: React.FC<NotebookEditorProps> = ({
           }}
           placeholder={_('Start writing about this book…')}
           ariaLabel={_('Notebook')}
-          className={
-            preview
-              ? 'hidden'
-              : 'h-full min-h-0 select-text overflow-y-auto text-start placeholder-shown:[direction:inherit]'
-          }
-          spellCheck
-          autoResize={false}
-          holdsReadAloud={false}
+          className={preview ? 'hidden' : 'h-full min-h-0'}
         />
       </div>
       <div className='flex min-h-8 flex-wrap items-center gap-2 text-xs'>
