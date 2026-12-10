@@ -206,7 +206,7 @@ describe('WebAppService', () => {
         override stream(): ReadableStream<Uint8Array<ArrayBuffer>> {
           return new ReadableStream({
             pull: async (c) => {
-              const handle = await opfsFileHandle('Readest/Books/late/new.epub');
+              const handle = await opfsFileHandle(`${LOCAL_BOOKS_SUBDIR}/late/new.epub`);
               const other = await handle.createWritable();
               setTimeout(() => void other.abort(), 50);
               c.error(new Error('connection lost'));
@@ -248,7 +248,7 @@ describe('WebAppService', () => {
 
       await expect(failed).rejects.toThrow('connection lost');
       await saved;
-      expect(await opfsText('Readest/Books/same/book.epub')).toBe('book bytes');
+      expect(await opfsText(`${LOCAL_BOOKS_SUBDIR}/same/book.epub`)).toBe('book bytes');
     });
   });
 
