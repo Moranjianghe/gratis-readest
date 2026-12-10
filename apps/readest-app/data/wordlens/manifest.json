@@ -15,99 +15,135 @@
       "source": "en",
       "target": "ar",
       "file": "en-ar.json",
-      "bytes": 990000,
-      "sha256": "911b9d4f7266f0d376dc116525efc929e38c544a4b88d865292b8bf222794bd8",
-      "entries": 12978
+      "bytes": 987829,
+      "sha256": "fb4c1b27d24b3f7353dc30f7090e7a0369b63a28cb2877d6cdd38ec92873df19",
+      "entries": 12956
     },
     {
       "pair": "en-de",
       "source": "en",
       "target": "de",
       "file": "en-de.json",
-      "bytes": 1010443,
-      "sha256": "b1d546d32ab89705e0a5a0627dead1366cd29145f2fe7f85e42400c22bf93fb6",
-      "entries": 15076
+      "bytes": 1009889,
+      "sha256": "3670d588c24243590e0288815ed4b80dba07722b4463ee3838b2dbbe08d6f76d",
+      "entries": 15087
     },
     {
       "pair": "en-en",
       "source": "en",
       "target": "en",
       "file": "en-en.json",
-      "bytes": 1810911,
-      "sha256": "55723a2989f243922a0a80891665309615521bf0371d6e51d889c1712ffa1c97",
-      "entries": 25038
+      "bytes": 1810188,
+      "sha256": "0ba4ce334eb9a5f02dd60a057dd5cf1f18de6d94e1bd87d4411c903b4560e55f",
+      "entries": 25066
     },
     {
       "pair": "en-es",
       "source": "en",
       "target": "es",
       "file": "en-es.json",
-      "bytes": 994077,
-      "sha256": "5af9c8e27fc8cea93b20072c814ff0ca76b1355636f4e25c01cac69f79e3df30",
-      "entries": 14921
+      "bytes": 993383,
+      "sha256": "c6137545a7973785e3efbd4e56eaa8fcb5121e0a3d7433be9ad0bfffe0d008e3",
+      "entries": 14929
     },
     {
       "pair": "en-fr",
       "source": "en",
       "target": "fr",
       "file": "en-fr.json",
-      "bytes": 980299,
-      "sha256": "c17c33af46d6de1cf023623dae21bea4c3a6f89f20ed5a85f6d9605c6ec6bc70",
-      "entries": 15209
+      "bytes": 979673,
+      "sha256": "990696c350a5605a94c6c8b0d62595027a65977622ff553651c9764d2596eb40",
+      "entries": 15222
     },
     {
       "pair": "en-hu",
       "source": "en",
       "target": "hu",
       "file": "en-hu.json",
-      "bytes": 925550,
-      "sha256": "e6033348fa9fef2174d8f75b95faf84e8157ca97ba213de3c2535370c14c4243",
-      "entries": 13788
+      "bytes": 924695,
+      "sha256": "ad372df3bb85d9a3c51c02addea13061ad9ec2d29a22fa34cb0e984e6de95625",
+      "entries": 13787
     },
     {
       "pair": "en-it",
       "source": "en",
       "target": "it",
       "file": "en-it.json",
-      "bytes": 979830,
-      "sha256": "b181667f3bda0ff6857d8126759884ab735519ccb840304218fcaae68ae80ce9",
-      "entries": 14884
+      "bytes": 979064,
+      "sha256": "02f22fe653fa8127f52e8a86950b172e2e189738de2b09b5e1f25679bd6c0e74",
+      "entries": 14893
+    },
+    {
+      "pair": "en-ja",
+      "source": "en",
+      "target": "ja",
+      "file": "en-ja.json",
+      "bytes": 978012,
+      "sha256": "8d0b5352e65d269230facf0d26ebddbfbd99f6b3d103b4a6a501f603771d2e51",
+      "entries": 14578
+    },
+    {
+      "pair": "en-nl",
+      "source": "en",
+      "target": "nl",
+      "file": "en-nl.json",
+      "bytes": 970741,
+      "sha256": "4e463f4d38c8ee154a7d997bad72a3a4e312065cf8b907896e8f38af44c8b9eb",
+      "entries": 14745
+    },
+    {
+      "pair": "en-pl",
+      "source": "en",
+      "target": "pl",
+      "file": "en-pl.json",
+      "bytes": 989009,
+      "sha256": "67974330ef31cf3c45a2be74d1a958403f21c9fd6cf41cd3fd00129cf5003a7d",
+      "entries": 14992
     },
     {
       "pair": "en-pt",
       "source": "en",
       "target": "pt",
       "file": "en-pt.json",
-      "bytes": 967561,
-      "sha256": "1c6ace522628b993171afe4c94855f5e93264721e0446205137e7631f3d0973b",
-      "entries": 14796
+      "bytes": 966786,
+      "sha256": "5ecae796b6d97dfc1cb752b12c2c26fbd3b02cb6ce78a05850e7cd89e584b727",
+      "entries": 14803
     },
     {
       "pair": "en-ru",
       "source": "en",
       "target": "ru",
       "file": "en-ru.json",
-      "bytes": 1274177,
-      "sha256": "d0d59f36f108e6253b389415bed0964cdaf721df60b53987aa556c4e3fed27fd",
-      "entries": 15064
+      "bytes": 1292591,
+      "sha256": "82874d3a86e486d5dc239941bb0db0544955f4eb682648c1f53c2bb33488d1b3",
+      "entries": 15072
+    },
+    {
+      "pair": "en-tr",
+      "source": "en",
+      "target": "tr",
+      "file": "en-tr.json",
+      "bytes": 934126,
+      "sha256": "e624551f6f96c51007a1646b823aaf9e3c7439fbbb02b11fd2c533e7620bfc7d",
+      "entries": 14423
     },
     {
       "pair": "en-vi",
       "source": "en",
       "target": "vi",
       "file": "en-vi.json",
-      "bytes": 655369,
-      "sha256": "eab2b70b32d2a83015dc5ec93db0bcc9db6d888c1cd1f7b990dad86b308e853b",
-      "entries": 9702
+      "bytes": 653595,
+      "sha256": "b875d3dfb3630818635c1fa43b899eae5a8658b9398202bd4010d5363a6df885",
+      "entries": 9679
     },
     {
       "pair": "en-zh",
       "source": "en",
       "target": "zh",
       "file": "en-zh.json",
-      "bytes": 1825158,
-      "sha256": "49054761efce31bb27a4c4a1438fe1d94fee4b52724c01339e98a0e1b744cebd",
-      "entries": 25226
+      "bytes": 1824343,
+      "sha256": "f983b52bac720fef3f23d567b46a9f1398a79e167a8391ce4354528c0e6cb758",
+      "entries": 25255
     },
     {
       "pair": "es-en",
@@ -150,8 +186,8 @@
       "source": "ru",
       "target": "en",
       "file": "ru-en.json",
-      "bytes": 2232007,
-      "sha256": "b2869a6d82ca6041d5fed3bc3ec54fcca30c113ef2fcc2adea69604b24f03e5a",
+      "bytes": 2231995,
+      "sha256": "4c7e715ef732add7ee2cf5c7d570c4dfc2351620670824b63497a3b7a6dc2bf8",
       "entries": 11063
     },
     {

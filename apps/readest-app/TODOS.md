@@ -1,5 +1,13 @@
 # TODOS
 
+## NeoDB web OAuth security
+
+- [ ] Avoid storing the dynamically registered OAuth client secret in browser
+      `sessionStorage`; investigate a server-side OAuth flow and secure credential
+      storage without exposing the secret to the browser. Review existing stored
+      credentials and migration, state validation, and sign-out behavior. The
+      current flow is flagged by CodeQL as clear-text sensitive data storage.
+
 ## Notebook editor follow-ups
 
 ### Verify near-limit editing on Android API 26
