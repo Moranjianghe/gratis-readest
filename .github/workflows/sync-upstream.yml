@@ -44,7 +44,8 @@ jobs:
             echo "No upstream commits to merge."
             exit 0
           fi
-          if ! tree=$(git -c core.hooksPath=/dev/null merge-tree --write-tree "$base" "$upstream"); then
+          if ! tree=$(git -c core.hooksPath=/dev/null merge-tree --write-tree "$base" "$upstream" 2>&1); then
+            printf '%s\n' "$tree"
             echo "::error::Upstream merge failed or has conflicts; main was not updated."
             exit 1
           fi
