@@ -139,6 +139,11 @@ Readest as usual.
    list. The choice is remembered per book; picking the narrator again returns
    to the recording.
 
+An EPUB whose audio was stripped, leaving its text and SMIL, has no recording
+to play: it offers no narrator, and Read Aloud uses a synthetic voice (#8598).
+One that shares its Audiobookshelf item with the audiobook streams that instead
+(see below).
+
 Two behaviours worth knowing:
 
 - **The highlight follows the recording exactly.** Media Overlays time whole
@@ -205,11 +210,32 @@ audiobook's timeline. SMIL clips are timed from the start of their own audio
 file, so the files are laid end to end, sorted by name with numbers compared
 as numbers, each as long as its last clip reaches. That is how Storyteller
 splits and names them, and it stretches each file's clips to cover the file.
-The timeline is used only when its length is within 3 seconds of the item's
+A file that ends up within half a second of one of the audiobook's chapter or
+track starts is moved to it: a copied AAC file runs up to one audio frame past
+its chapter, 0.7 seconds over 60 chapters. The timeline is used only when its length is within 3 seconds of the item's
 audiobook, the tolerance Storyteller allows when mapping its own read-aloud
 EPUBs. An EPUB aligned to another recording, or one that left out a chapter
 (Storyteller 2 drops audio that matched no text, such as opening credits),
 syncs its reading position only.
+
+#### Without the audio in the EPUB
+
+The EPUB doesn't need its own copy of the audio (#8598). With the audio files
+removed and the text and SMIL kept, it syncs as above, and **Read Aloud streams
+the item's audiobook** while it highlights the text the SMIL times.
+
+`src/services/audiobookshelf/overlayRecording.ts` finds that recording when Read
+Aloud starts: the item's tracks and where each SMIL audio file starts in them.
+`loadMediaOverlaySection` then moves each clip to its place in the audiobook,
+so the whole book plays from one `MultiTrackNarrationClock`, as an
+Audiobookshelf pairing does, with no reload between chapters. An audiobook
+downloaded for offline listening is not used.
+
+A synthetic voice reads instead when, as Read Aloud starts, the audiobook's
+length doesn't match, the server can't be reached or doesn't answer within 15 s,
+or the app can't decode a codec the server names for its tracks (AAC on standard
+Linux builds, ALAC and Dolby in Chromium). Once the audiobook plays, a failure
+stops Read Aloud, as with any other recording.
 
 ### How it works
 
@@ -352,7 +378,8 @@ reader's own highlight style.
 A book that carries embedded narration shows a headphones badge on its library
 cover.
 `Book.hasNarration` is set at import time (`importBook` in
-`src/services/bookService.ts`) because the library list never opens the file. It
+`src/services/bookService.ts`) when the file holds audio its overlays name
+(`hasEmbeddedNarration`), because the library list never opens the file. It
 is derived from the file on every import, like `format`, so it needs none of the
 field-level LWW timestamps that user-editable book fields carry.
 

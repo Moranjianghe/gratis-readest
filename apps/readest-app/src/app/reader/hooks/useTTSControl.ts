@@ -18,6 +18,7 @@ import {
   TTSVoicesGroup,
 } from '@/services/tts';
 import { DEFAULT_SENTENCE_GAP_SEC } from '@/services/tts/EdgeTTSClient';
+import { loadOverlayRecording } from '@/services/audiobookshelf/overlayRecording';
 import { resolveTargetLang } from '@/services/translators/utils';
 import { DEFAULT_PARAGRAPH_GAP_SEC, TTSLoopState } from '@/services/tts/TTSController';
 import { scaleGapForRate } from '@/services/tts/gap';
@@ -782,6 +783,43 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsController, bookKey]);
 
+  // Turning the phone or resizing the window keeps a scrolled view's top edge
+  // where it was on its page. That can leave the voice off screen, and in a PDF
+  // put a page the voice isn't on under the view's middle: the location foliate
+  // reports once the view settles read as the reader leaving the voice. Follow
+  // it again first. This observer runs after foliate's, which keeps the top edge.
+  // Vertical text and pages scrolled sideways wait for the next sentence.
+  useEffect(() => {
+    const view = getView(bookKey);
+    if (!ttsController || !view) return;
+    const { renderer } = view;
+    const observer = new ResizeObserver(() => {
+      const viewSettings = getViewSettings(bookKey);
+      const cfi = ttsController.getCurrentPlaybackCfi();
+      if (!placesScrolledFollow(view) || !followingTTSLocationRef.current) return;
+      if (!cfi || !viewSettings) return;
+      const contents = renderer.getContents();
+      if (contents.some(({ doc }) => (doc.getSelection()?.toString().length ?? 0) > 0)) return;
+      if (isTypingNote()) return;
+      const { anchor, index } = view.resolveCFI(cfi);
+      // At a chapter's top, the chapter named as shown can be the one before,
+      // and text is measured from that one: go to the voice, as its mark does.
+      if (!showsPagesAround(view) && index !== renderer.primaryIndex) {
+        sectionChangingTimestampRef.current = Date.now();
+        jumpNextFollowRef.current = true;
+        view.goTo?.(cfi);
+        return;
+      }
+      // The voice's own page: the one named as shown can be another.
+      const doc = contents.find((x) => x.index === index)?.doc;
+      const range = doc && anchor(doc);
+      if (range && isRendered(range)) followInScrolledView(view, range, viewSettings, true);
+    });
+    observer.observe(renderer);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ttsController, bookKey]);
+
   // Location tracking — keep followingTTSLocationRef in sync with showBackToCurrentTTSLocation
   useEffect(() => {
     if (showBackToCurrentTTSLocation) {
@@ -1133,6 +1171,9 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // book key here or the per-book audio cache never gets a hash to open.
         ttsController.bookKey = bookKey;
         ttsController.pairedAudiobook = bookData.config?.audiobook;
+        const { book } = bookData;
+        ttsController.loadOverlayRecording = () =>
+          loadOverlayRecording(appService, book, view.book);
         ttsControllerRef.current = ttsController;
         setTtsController(ttsController);
         ttsSessionManager.claim(bookKey, ttsController, {
