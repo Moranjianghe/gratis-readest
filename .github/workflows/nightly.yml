@@ -12,7 +12,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '0 22 * * *' # 22:00 UTC = 06:00 GMT+8
+    - cron: '45 22 * * *' # After the 22:15 UTC sync and its push trigger.
   workflow_dispatch:
 
 permissions:
@@ -28,7 +28,11 @@ jobs:
   compute-version:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      skip_build: ${{ steps.recent.outputs.skip_build }}
       nightly_version: ${{ steps.v.outputs.nightly_version }}
       source_sha: ${{ steps.v.outputs.source_sha }}
     steps:
@@ -36,6 +40,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: check recent Nightly artifacts for scheduled builds
+        id: recent
+        continue-on-error: true
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/nightly_check.py
+
       - id: v
         run: |
           BASE=$(node -p "require('./apps/readest-app/package.json').version")
@@ -45,6 +57,7 @@ jobs:
 
   build:
     needs: compute-version
+    if: needs.compute-version.outputs.skip_build != 'true'
     permissions:
       contents: read
       # Required by actions/attest-build-provenance: id-token mints the Sigstore
@@ -78,6 +91,8 @@ jobs:
             args: '--target aarch64-pc-windows-msvc --bundles nsis'
 
     runs-on: ${{ matrix.config.os }}
+    env:
+      GRATIS_SCRIPTS: .github/scripts
     # Backstop only — must stay ABOVE setup time + the per-step timeouts below.
     timeout-minutes: ${{ matrix.config.release == 'android' && 150 || 90 }}
     steps:
@@ -211,71 +226,41 @@ jobs:
           echo "SENTRY_PROJECT=readest" >> .env.local
           cp .env.local apps/readest-app/.env.local
 
-      # ──────────────────────────── ANDROID ────────────────────────────
-      # `pnpm tauri android init` + `git checkout .` reverts tracked files
-      # (including package.json), so the nightly version MUST be patched AFTER
-      # the checkout. Mirrors release.yml's android build/signing steps.
-      - name: build and sign Android apks
+      - name: initialize Android project
         if: matrix.config.release == 'android'
-        shell: bash
-        timeout-minutes: 120
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        working-directory: apps/readest-app
         run: |
           set -euo pipefail
-          version="${{ needs.compute-version.outputs.nightly_version }}"
-          cd apps/readest-app/
           rm -rf src-tauri/gen/android
           pnpm tauri android init
           pnpm tauri icon ../../data/icons/readest-book.png
           git checkout .
-          # Patch the nightly version AFTER checkout so the stamp survives.
+          # Stamp only after restoring tracked Android files and package.json.
+          version="${{ needs.compute-version.outputs.nightly_version }}"
           node -e "const f='package.json';const j=require('./'+f);j.version='${version}';require('fs').writeFileSync(f, JSON.stringify(j,null,2)+'\n')"
 
-          pushd src-tauri/gen/android
-          printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' \
-            "$ANDROID_KEY_ALIAS" \
-            "$ANDROID_KEY_PASSWORD" \
-            "$RUNNER_TEMP/keystore.jks" > keystore.properties
-          popd
+      - name: build Android packages
+        if: matrix.config.release == 'android'
+        timeout-minutes: 120
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+        run: bash "$GRATIS_SCRIPTS/build-android.sh" universal arm64
 
-          printf '%s' "$ANDROID_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
-
-          echo "Verifying Android keystore and alias..."
-          test -s "$RUNNER_TEMP/keystore.jks"
-          keytool -list \
-            -keystore "$RUNNER_TEMP/keystore.jks" \
-            -storepass "$ANDROID_KEY_PASSWORD" \
-            -alias "$ANDROID_KEY_ALIAS" \
-            >/dev/null
-          echo "Android keystore alias verified."
-
-          cp "$RUNNER_TEMP/keystore.jks" "$RUNNER_TEMP/keystore-verify.jks"
-          keytool -keypasswd \
-            -keystore "$RUNNER_TEMP/keystore-verify.jks" \
-            -storepass "$ANDROID_KEY_PASSWORD" \
-            -keypass "$ANDROID_KEY_PASSWORD" \
-            -alias "$ANDROID_KEY_ALIAS" \
-            -new "$(openssl rand -hex 32)" \
-            >/dev/null
-          rm -f "$RUNNER_TEMP/keystore-verify.jks"
-          echo "Android private-key password verified."
-
-          apk_path=src-tauri/gen/android/app/build/outputs/apk/universal/release
-          universal_apk=Readest_${version}_universal.apk
-          arm64_apk=Readest_${version}_arm64.apk
-          pnpm tauri android build
-          cp ${apk_path}/app-universal-release.apk $universal_apk
-          pnpm tauri signer sign $universal_apk
-          pnpm tauri android build -t aarch64
-          cp ${apk_path}/app-universal-release.apk $arm64_apk
-          pnpm tauri signer sign $arm64_apk
+      - name: sign Android updates
+        if: matrix.config.release == 'android'
+        working-directory: apps/readest-app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          version="${{ needs.compute-version.outputs.nightly_version }}"
+          pnpm exec tauri signer sign "Readest_${version}_universal.apk"
+          pnpm exec tauri signer sign "Readest_${version}_arm64.apk"
 
       # ──────────────────────────── DESKTOP ────────────────────────────
       # Linux ships on the CEF runtime: `pnpm tauri` (mirrors release.yml; see
@@ -333,60 +318,22 @@ jobs:
           [ -e "${lib%/lib}/bin/00-no-userns-prompt.hook" ] \
             || { echo "::error::the no-userns-prompt hook is missing from the AppImage bundle"; exit 1; }
 
-      # Portable Windows build: rebuild with NEXT_PUBLIC_PORTABLE_APP=true and
-      # ship the raw exe (mirrors release.yml). Runs after the NSIS build above.
-      - name: build and sign portable binaries (Windows only)
-        if: matrix.config.os == 'windows-latest'
+      - name: build portable executable
+        id: portable
+        if: matrix.config.release == 'windows'
         shell: bash
         timeout-minutes: 30
+        run: bash "$GRATIS_SCRIPTS/build-portable.sh" "${{ matrix.config.rust_target }}"
+
+      - name: sign portable update
+        if: matrix.config.release == 'windows'
+        shell: bash
+        working-directory: apps/readest-app
         env:
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          version="${{ needs.compute-version.outputs.nightly_version }}"
-          arch="${{ matrix.config.arch }}"
-          rust_target="${{ matrix.config.rust_target }}"
-
-          # The clean NSIS build above produced one bundle/nsis/*-setup.exe (+
-          # .sig). The portable rebuild below runs `tauri
-          # build ... --bundles nsis` AGAIN with NEXT_PUBLIC_PORTABLE_APP=true,
-          # which OVERWRITES that installer with a portable-flavored one. Stage
-          # the clean installer + its updater .sig to a safe dir FIRST so the
-          # collect step can read the untouched copy for the windows-* keys.
-          nsis_dir="target/${rust_target}/release/bundle/nsis"
-          mapfile -t installers < <(find "$nsis_dir" -maxdepth 1 -type f -name '*-setup.exe' ! -name '*.sig' -print)
-          if [ "${#installers[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one Windows installer in $nsis_dir"
-            printf '%s\n' "${installers[@]}"
-            exit 1
-          fi
-          nsis_src="${installers[0]}"
-          nsis_name="$(basename "$nsis_src")"
-          mkdir -p nsis-staged
-          cp "$nsis_src" "nsis-staged/${nsis_name}"
-          cp "${nsis_src}.sig" "nsis-staged/${nsis_name}.sig"
-
-          pushd apps/readest-app/
-          echo "NEXT_PUBLIC_PORTABLE_APP=true" >> .env.local
-          pnpm tauri build ${{ matrix.config.args }}
-          popd
-
-          if [ "$arch" = "x86_64" ]; then
-            bin_file="Readest_${version}_x64-portable.exe"
-          else
-            bin_file="Readest_${version}_arm64-portable.exe"
-          fi
-          exe_file=$(find "target/${rust_target}/release" -maxdepth 1 -type f -iname '*.exe' -print -quit)
-          [ -n "$exe_file" ] || { echo "::error::portable executable is missing"; exit 1; }
-          # Browsers on Windows refuse to download zips containing exe files, so
-          # ship the exe directly (matches release.yml).
-          cp "$exe_file" "$bin_file"
-          pushd apps/readest-app/
-          pnpm tauri signer sign "../../$bin_file"
-          popd
+          FILE: ${{ steps.portable.outputs.file }}
+        run: pnpm exec tauri signer sign "../../$FILE"
 
       # ─────────────────────── COLLECT ARTIFACTS ───────────────────────
       # Each leg copies its distributable artifacts (+ .sig) into ./nightly-out.
@@ -398,11 +345,10 @@ jobs:
           set -euo pipefail
           version="${{ needs.compute-version.outputs.nightly_version }}"
           release="${{ matrix.config.release }}"
-          arch="${{ matrix.config.arch }}"
           out="$PWD/nightly-out"
           mkdir -p "$out"
           # Cargo WORKSPACE: bundles land in the REPO-ROOT target/ dir, not
-          # apps/readest-app/src-tauri/target/ (matches release.yml line 371).
+          # apps/readest-app/src-tauri/target/.
           bundle="target"
 
           # Stage one artifact and its .sig into $out.
@@ -423,24 +369,11 @@ jobs:
               add_entry "apps/readest-app/Readest_${version}_arm64.apk" "Readest_${version}_arm64.apk"
               ;;
             windows)
-              if [ "$arch" = "x86_64" ]; then
-                portable_name="Readest_${version}_x64-portable.exe"
-              else
-                portable_name="Readest_${version}_arm64-portable.exe"
-              fi
-              mapfile -t staged_installers < <(find nsis-staged -maxdepth 1 -type f -name '*-setup.exe' ! -name '*.sig' -print)
-              if [ "${#staged_installers[@]}" -ne 1 ]; then
-                echo "::error::expected exactly one staged Windows installer"
-                printf '%s\n' "${staged_installers[@]}"
-                exit 1
-              fi
-              nsis_path="${staged_installers[0]}"
-              nsis_name="$(basename "$nsis_path")"
-              # Read the CLEAN NSIS installer staged before the portable rebuild
-              # (the rebuild overwrites bundle/nsis/...-setup.exe). See the
-              # "build and sign portable binaries" step.
-              add_entry "nsis-staged/${nsis_name}" "$nsis_name"
-              # Portable exe was copied + signed into the repo root above.
+              nsis_dir="target/${{ matrix.config.rust_target }}/release/bundle/nsis"
+              mapfile -t installers < <(find "$nsis_dir" -maxdepth 1 -type f -name '*-setup.exe')
+              [ "${#installers[@]}" -eq 1 ] || { echo "::error::expected one Windows installer"; exit 1; }
+              add_entry "${installers[0]}" "$(basename "${installers[0]}")"
+              portable_name="${{ steps.portable.outputs.file }}"
               add_entry "$portable_name" "$portable_name"
               ;;
             linux)
@@ -567,41 +500,9 @@ jobs:
 
       - name: build Arch Linux package
         if: matrix.config.release == 'linux' && matrix.config.arch == 'x86_64'
-        shell: bash
         env:
           NIGHTLY_VERSION: ${{ needs.compute-version.outputs.nightly_version }}
-        run: |
-          set -euo pipefail
-          mapfile -t debs < <(find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print)
-          [ "${#debs[@]}" -eq 1 ] || { echo '::error::expected one Debian package'; exit 1; }
-          work=$(mktemp -d "$RUNNER_TEMP/arch-package.XXXXXX")
-          cp .github/scripts/PKGBUILD "$work/PKGBUILD"
-          cp "${debs[0]}" "$work/readest.deb"
-          deb_sha=$(sha256sum "$work/readest.deb" | cut -d' ' -f1)
-          echo "Debian source SHA-256: $deb_sha"
-          docker run --rm \
-            -v "$work:/work" -w /work \
-            -e NIGHTLY_VERSION -e GITHUB_RUN_NUMBER -e GITHUB_RUN_ATTEMPT -e DEB_SHA256="$deb_sha" \
-            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            archlinux@sha256:bddb91b7a73f31ed6be307fc8ec75e5dd59ff8ccf6c5a1bbb8205f14702c6b4a \
-            bash -euo pipefail -c '
-              pacman -Syu --noconfirm --needed base-devel
-              getent group "$HOST_GID" >/dev/null || groupadd -g "$HOST_GID" builder
-              useradd -m -u "$HOST_UID" -g "$HOST_GID" builder
-              runuser -u builder -- makepkg --nodeps --noconfirm
-              mapfile -t packages < <(find /work -maxdepth 1 -name "*.pkg.tar.zst" -type f)
-              [ "${#packages[@]}" -eq 1 ]
-              pacman -U --noconfirm "${packages[0]}"
-              pacman -Qi gratis-readest-nightly
-              pacman -Ql gratis-readest-nightly
-              cef=$(find /usr -name libcef.so -type f -print -quit)
-              [ -n "$cef" ]
-              ldd "$cef" | tee /tmp/cef-ldd
-              ! grep -q "not found" /tmp/cef-ldd
-            '
-          mapfile -t packages < <(find "$work" -maxdepth 1 -name '*.pkg.tar.zst' -type f)
-          [ "${#packages[@]}" -eq 1 ] || { echo '::error::expected one Arch package'; exit 1; }
-          cp "${packages[0]}" nightly-out/
+        run: bash "$GRATIS_SCRIPTS/build-arch.sh" nightly-out
 
       - name: attest Arch package
         if: matrix.config.release == 'linux' && matrix.config.arch == 'x86_64'

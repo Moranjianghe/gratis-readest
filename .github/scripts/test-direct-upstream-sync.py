@@ -104,6 +104,29 @@ class DirectUpstreamSyncTests(unittest.TestCase):
         self.assertIn("merge failed or has conflicts", result.stdout)
         self.assertEqual(self.origin_head(), base)
 
+    def test_next_sync_after_manual_resolution_keeps_the_fork_change(self):
+        product = self.commit("shared.txt", "product\n", "product")
+        git(self.source, "push", "origin", "main")
+        git(self.source, "checkout", "-b", "upstream-main", "HEAD^")
+        upstream = self.commit("shared.txt", "upstream\n", "upstream")
+        git(self.source, "push", "upstream", "HEAD:main")
+        self.assertNotEqual(self.run_sync().returncode, 0)
+
+        # The conflict was resolved on main by keeping our file and both parents.
+        tree = git(self.source, "rev-parse", f"{product}^{{tree}}")
+        resolved = git(self.source, "commit-tree", tree, "-p", product, "-p", upstream, "-m", "resolve")
+        git(self.source, "push", "origin", f"{resolved}:main")
+        self.assertIn("No upstream commits to merge", self.run_sync().stdout)
+
+        next_upstream = self.commit("other.txt", "next\n", "next")
+        git(self.source, "push", "upstream", "HEAD:main")
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        head = self.origin_head()
+        self.assertEqual(git(self.origin, "show", "-s", "--format=%P", head), f"{resolved} {next_upstream}")
+        self.assertEqual(git(self.origin, "show", f"{head}:shared.txt"), "product")
+        self.assertEqual(git(self.origin, "show", f"{head}:other.txt"), "next")
+
     def test_concurrent_update_rejects_non_fast_forward_push(self):
         base = self.origin_head()
         self.commit("candidate.txt", "upstream\n", "upstream")

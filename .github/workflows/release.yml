@@ -4,12 +4,6 @@ on:
   schedule:
     - cron: '30 23 * * *'
   workflow_dispatch:
-    inputs:
-      android_only_resume:
-        description: 'Resume only the Android builds for the existing gratis-v0.12.26 draft'
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -28,13 +22,8 @@ jobs:
       release_ready: ${{ steps.prepare.outputs.release_ready }}
       release_id: ${{ steps.prepare.outputs.release_id }}
       release_tag: ${{ steps.prepare.outputs.release_tag }}
-      release_title: ${{ steps.prepare.outputs.release_title }}
-      release_url: ${{ steps.prepare.outputs.release_url }}
-      release_note: ${{ steps.prepare.outputs.release_note }}
       release_version: ${{ steps.prepare.outputs.release_version }}
       source_sha: ${{ steps.prepare.outputs.source_sha }}
-      android_only_resume: ${{ steps.prepare.outputs.android_only_resume }}
-      build_matrix: ${{ steps.prepare.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,181 +31,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
-        with:
-          node-version: 24
-
       - name: resolve upstream release and prepare draft
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_CREATE_TOKEN: ${{ secrets.UPSTREAM_SYNC_PAT }}
-          ANDROID_ONLY_RESUME: ${{ inputs.android_only_resume }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          android_only_resume=${ANDROID_ONLY_RESUME:-false}
-          [[ "$android_only_resume" == true || "$android_only_resume" == false ]] || { echo '::error::Invalid Android-only recovery input.'; exit 1; }
-          if [ "$android_only_resume" = true ] && { [ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch ] || [ "${GITHUB_REF:-}" != refs/heads/main ]; }; then
-            echo '::error::Android-only recovery is allowed only from workflow_dispatch on main.'
-            exit 1
-          fi
-
-          upstream_release=$(gh api repos/readest/readest/releases/latest)
-          upstream_tag=$(jq -r '.tag_name' <<<"$upstream_release")
-          [[ "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::unsupported upstream tag: $upstream_tag"; exit 1; }
-          version=${BASH_REMATCH[1]}
-          current_version=$(node -p "require('./apps/readest-app/package.json').version")
-          if [ "$current_version" != "$version" ]; then
-            echo "No release: main version $current_version does not match latest upstream release $version."
-            echo 'release_ready=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git fetch https://github.com/readest/readest.git "refs/tags/$upstream_tag"
-          upstream_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
-          source_sha=$(git rev-parse HEAD)
-          if ! git merge-base --is-ancestor "$upstream_sha" "$source_sha"; then
-            echo "No release: upstream release commit $upstream_sha is not merged into main."
-            echo 'release_ready=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          release_tag="gratis-$upstream_tag"
-          main_sha=$source_sha
-          releases=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate --slurp)
-          matches=$(jq -c --arg tag "$release_tag" '[.[][] | select(.tag_name == $tag)]' <<<"$releases")
-          match_count=$(jq 'length' <<<"$matches")
-          [ "$match_count" -le 1 ] || { echo '::error::Multiple releases use the target tag.'; exit 1; }
-          existing=$(jq -c 'first // empty' <<<"$matches")
-          if [ -n "$existing" ]; then
-            draft_state=$(jq -r 'if (.draft | type) == "boolean" then .draft else empty end' <<<"$existing")
-            [[ "$draft_state" == true || "$draft_state" == false ]] || { echo '::error::Release has an invalid draft state.'; exit 1; }
-            if [ "$draft_state" = false ]; then
-              echo "Release $release_tag is already published."
-              echo 'release_ready=false' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            release_id=$(jq -er '.id | numbers' <<<"$existing")
-            assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/$release_id/assets?per_page=100" --paginate --slurp)
-            asset_count=$(jq '[.[][]] | length' <<<"$assets")
-            if [ "$android_only_resume" = true ]; then
-              expected_release_id=471808956
-              expected_tag=gratis-v0.12.26
-              expected_source_sha=4e516dd3c7d38b9cd115c161717113f3c0673352
-              [ "$release_id" = "$expected_release_id" ] && [ "$release_tag" = "$expected_tag" ] && [ "$version" = 0.12.26 ] \
-                || { echo '::error::Android-only recovery target does not match the approved 0.12.26 draft.'; exit 1; }
-              source_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/$release_tag" --jq .sha)
-              [ "$source_sha" = "$expected_source_sha" ] || { echo '::error::Android-only recovery tag SHA changed.'; exit 1; }
-              tagged_version=$(git show "$source_sha:apps/readest-app/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).version))')
-              [ "$tagged_version" = "$version" ] || { echo '::error::Draft tag version does not match the upstream release.'; exit 1; }
-              git merge-base --is-ancestor "$upstream_sha" "$source_sha" || { echo '::error::Draft tag does not contain the upstream release commit.'; exit 1; }
-              git merge-base --is-ancestor "$source_sha" "$main_sha" || { echo '::error::Draft tag is not an ancestor of current main.'; exit 1; }
-              bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
-
-              expected_assets=(
-                "gratis-readest-${version}-11.1-x86_64.pkg.tar.zst"
-                "Gratis.Readest-${version}-1.aarch64.rpm" "Gratis.Readest-${version}-1.aarch64.rpm.sig"
-                "Gratis.Readest-${version}-1.x86_64.rpm" "Gratis.Readest-${version}-1.x86_64.rpm.sig"
-                "Gratis.Readest_${version}_aarch64.AppImage" "Gratis.Readest_${version}_aarch64.AppImage.sig"
-                "Gratis.Readest_${version}_amd64.AppImage" "Gratis.Readest_${version}_amd64.AppImage.sig"
-                "Gratis.Readest_${version}_amd64.deb" "Gratis.Readest_${version}_amd64.deb.sig"
-                "Gratis.Readest_${version}_arm64.deb" "Gratis.Readest_${version}_arm64.deb.sig"
-                "Gratis.Readest_${version}_arm64-setup.exe" "Gratis.Readest_${version}_arm64-setup.exe.sig"
-                "Gratis.Readest_${version}_x64-setup.exe" "Gratis.Readest_${version}_x64-setup.exe.sig"
-                "Readest-${version}-1.koplugin.zip"
-                "Readest-${version}.calibre-plugin.zip"
-                "Readest-${version}.crosspoint-plugin.zip"
-                "Readest_${version}_arm64-portable.exe" "Readest_${version}_arm64-portable.exe.sig"
-                "Readest_${version}_x64-portable.exe" "Readest_${version}_x64-portable.exe.sig"
-                latest.json send-to-readest-0.2.1.zip
-              )
-              mapfile -t current_assets < <(jq -r '[.[][] | .name] | sort[]' <<<"$assets")
-              for expected_asset in "${expected_assets[@]}"; do
-                printf '%s\n' "${current_assets[@]}" | grep -Fxq -- "$expected_asset" \
-                  || { echo "::error::Android-only recovery is missing existing asset: $expected_asset"; exit 1; }
-              done
-              for current_asset in "${current_assets[@]}"; do
-                if printf '%s\n' "${expected_assets[@]}" | grep -Fxq -- "$current_asset"; then continue; fi
-                case "$current_asset" in
-                  release-notes.json|"Readest_${version}_arm64.apk"|"Readest_${version}_arm64.apk.sig"|"Readest_${version}_armv7.apk"|"Readest_${version}_armv7.apk.sig"|"Readest_${version}_legacy.apk"|"Readest_${version}_legacy.apk.sig") ;;
-                  *) echo "::error::Android-only recovery found unexpected existing asset: $current_asset"; exit 1 ;;
-                esac
-              done
-              for arch in arm64 armv7 legacy; do
-                apk="Readest_${version}_${arch}.apk"
-                has_apk=$(printf '%s\n' "${current_assets[@]}" | grep -Fxq -- "$apk" && echo true || echo false)
-                has_sig=$(printf '%s\n' "${current_assets[@]}" | grep -Fxq -- "$apk.sig" && echo true || echo false)
-                [ "$has_apk" = "$has_sig" ] || { echo "::error::Android-only recovery found an incomplete APK/signature pair for $arch."; exit 1; }
-              done
-            elif [ "$asset_count" -ne 0 ]; then
-              echo "::warning::Draft $release_tag already has assets; stopping without overwriting them."
-              echo 'release_ready=false' >> "$GITHUB_OUTPUT"
-              exit 0
-            else
-              source_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/$release_tag" --jq .sha)
-              tagged_version=$(git show "$source_sha:apps/readest-app/package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).version))')
-              [ "$tagged_version" = "$version" ] || { echo '::error::Draft tag version does not match the upstream release.'; exit 1; }
-              git merge-base --is-ancestor "$upstream_sha" "$source_sha" || { echo '::error::Draft tag does not contain the upstream release commit.'; exit 1; }
-              git merge-base --is-ancestor "$source_sha" "$main_sha" || { echo '::error::Draft tag is not an ancestor of current main.'; exit 1; }
-              bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
-            fi
-            release_url=$(jq -er '.html_url | strings' <<<"$existing")
-            release_title=$(jq -er '.name | strings' <<<"$existing")
-            release_note=$(jq -r '.body // ""' <<<"$existing")
-          else
-            if [ "$android_only_resume" = true ]; then
-              echo '::error::Android-only recovery requires the existing 0.12.26 draft; refusing to create a release.'
-              exit 1
-            fi
-            tag_state=$(bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha")
-            if [ "$tag_state" = missing ]; then
-              [ -n "${RELEASE_CREATE_TOKEN:-}" ] || { echo '::error::Set the UPSTREAM_SYNC_PAT repository secret to create workflow-associated release tags.'; exit 1; }
-              GH_TOKEN="$RELEASE_CREATE_TOKEN" gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-                -f "ref=refs/tags/$release_tag" -f "sha=$source_sha" --silent
-            fi
-            bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
-            notes=$(node -e 'const x=require("./apps/readest-app/release-notes.json").releases[process.argv[1]]||{}; console.log((x.notes||[]).map((n,i)=>`${i+1}. ${n}`).join("\n"))' "$version")
-            release_title="Gratis Readest $version"
-            release_note=$(printf 'Follows Readest %s at %s.\n\n%s' "$upstream_tag" "$upstream_sha" "$notes")
-            [ -n "${RELEASE_CREATE_TOKEN:-}" ] || { echo '::error::Set the UPSTREAM_SYNC_PAT repository secret to create the release draft.'; exit 1; }
-            release_url=$(GH_TOKEN="$RELEASE_CREATE_TOKEN" gh release create "$release_tag" --draft --verify-tag --title "$release_title" --notes "$release_note")
-            bash .github/scripts/check-release-tag.sh "$release_tag" "$source_sha" --must-exist
-            release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$release_tag" --jq .id)
-          fi
-
-          if [ "$android_only_resume" != true ]; then
-            jq -n --arg version "$version" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              '{version:$version,pub_date:$pub_date,notes:"Gratis Readest release",platforms:{}}' > latest.json
-            gh release upload "$release_tag" latest.json
-          fi
-
-          if [ "$android_only_resume" = true ]; then
-            build_matrix='[{"os":"ubuntu-latest","release":"android","arch":"arm64","rust_target":"aarch64-linux-android","android_args":"-t aarch64"},{"os":"ubuntu-latest","release":"android","arch":"armv7","rust_target":"armv7-linux-androideabi","android_args":"-t armv7"},{"os":"ubuntu-latest","release":"android","arch":"legacy","rust_target":"i686-linux-android,x86_64-linux-android","android_args":"-t i686 -t x86_64"}]'
-          else
-            build_matrix='[{"os":"ubuntu-latest","release":"android","arch":"arm64","rust_target":"aarch64-linux-android","android_args":"-t aarch64"},{"os":"ubuntu-latest","release":"android","arch":"armv7","rust_target":"armv7-linux-androideabi","android_args":"-t armv7"},{"os":"ubuntu-latest","release":"android","arch":"legacy","rust_target":"i686-linux-android,x86_64-linux-android","android_args":"-t i686 -t x86_64"},{"os":"ubuntu-22.04","release":"linux","arch":"x86_64","rust_target":"x86_64-unknown-linux-gnu"},{"os":"ubuntu-22.04-arm","release":"linux","arch":"aarch64","rust_target":"aarch64-unknown-linux-gnu"},{"os":"windows-latest","release":"windows","arch":"x86_64","rust_target":"x86_64-pc-windows-msvc","args":"--target x86_64-pc-windows-msvc --bundles nsis"},{"os":"windows-latest","release":"windows","arch":"aarch64","rust_target":"aarch64-pc-windows-msvc","args":"--target aarch64-pc-windows-msvc --bundles nsis"}]'
-          fi
-
-          echo 'release_ready=true' >> "$GITHUB_OUTPUT"
-          echo "android_only_resume=$android_only_resume" >> "$GITHUB_OUTPUT"
-          echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
-          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
-          echo "release_title=$release_title" >> "$GITHUB_OUTPUT"
-          echo "release_url=$release_url" >> "$GITHUB_OUTPUT"
-          delimiter="RELEASE_NOTE_$(openssl rand -hex 8)"
-          {
-            echo "release_note<<$delimiter"
-            printf '%s\n' "$release_note"
-            echo "$delimiter"
-          } >> "$GITHUB_OUTPUT"
-          echo "release_version=$version" >> "$GITHUB_OUTPUT"
-          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+        run: bash .github/scripts/prepare-release.sh
 
   build-koreader-plugin:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
+    if: needs.get-release.outputs.release_ready == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -266,7 +90,7 @@ jobs:
 
   build-calibre-plugin:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
+    if: needs.get-release.outputs.release_ready == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -297,7 +121,7 @@ jobs:
 
   build-crosspoint-plugin:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
+    if: needs.get-release.outputs.release_ready == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -337,7 +161,7 @@ jobs:
 
   build-browser-extension:
     needs: get-release
-    if: needs.get-release.outputs.release_ready == 'true' && needs.get-release.outputs.android_only_resume != 'true'
+    if: needs.get-release.outputs.release_ready == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -383,15 +207,57 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config: ${{ fromJSON(needs.get-release.outputs.build_matrix) }}
+        config:
+          - os: ubuntu-latest
+            release: android
+            arch: arm64
+            rust_target: aarch64-linux-android
+          - os: ubuntu-latest
+            release: android
+            arch: armv7
+            rust_target: armv7-linux-androideabi
+          - os: ubuntu-latest
+            release: android
+            arch: legacy
+            rust_target: i686-linux-android,x86_64-linux-android
+          - os: ubuntu-22.04
+            release: linux
+            arch: x86_64
+            rust_target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            release: linux
+            arch: aarch64
+            rust_target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            release: windows
+            arch: x86_64
+            rust_target: x86_64-pc-windows-msvc
+            args: --target x86_64-pc-windows-msvc --bundles nsis
+          - os: windows-latest
+            release: windows
+            arch: aarch64
+            rust_target: aarch64-pc-windows-msvc
+            args: --target aarch64-pc-windows-msvc --bundles nsis
 
     runs-on: ${{ matrix.config.os }}
+    env:
+      GRATIS_SCRIPTS: ${{ needs.get-release.outputs.source_sha != github.sha && '.gratis-ci/.github/scripts' || '.github/scripts' }}
     # Leave room for setup and signing after the long Android builds.
     timeout-minutes: ${{ matrix.config.release == 'android' && 150 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.get-release.outputs.source_sha }}
+          persist-credentials: false
+
+      # An empty draft can point to a commit older than these workflow helpers.
+      - name: check out matching workflow scripts for an older draft
+        if: needs.get-release.outputs.source_sha != github.sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          path: .gratis-ci
           persist-credentials: false
 
       - name: initialize git submodules
@@ -533,114 +399,54 @@ jobs:
           echo "SENTRY_PROJECT=readest" >> .env.local
           cp .env.local apps/readest-app/.env.local
 
-      - name: build and upload Android apk
+      - name: initialize Android project
         if: matrix.config.release == 'android'
-        timeout-minutes: 120
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        working-directory: apps/readest-app
         run: |
           set -euo pipefail
-          cd apps/readest-app/
           rm -rf src-tauri/gen/android
           pnpm tauri android init
           pnpm tauri icon ../../data/icons/readest-book.png
           git checkout .
 
-          keystore_file="$RUNNER_TEMP/keystore.jks"
-          printf '%s' "$ANDROID_KEY_BASE64" | base64 --decode > "$keystore_file"
-          unset ANDROID_KEY_BASE64
-          [[ -s "$keystore_file" ]] || { echo '::error::Decoded Android keystore is empty.'; exit 1; }
-          export ANDROID_KEYSTORE_PATH="$keystore_file"
+      - name: build Android packages
+        if: matrix.config.release == 'android'
+        timeout-minutes: 120
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+        run: bash "$GRATIS_SCRIPTS/build-android.sh" "${{ matrix.config.arch }}"
 
-          # Validate both the JKS password and private-key password on the CI
-          # JDK before starting the long Android build.
-          if ! keytool -list -keystore "$keystore_file" -alias "$ANDROID_KEY_ALIAS" \
-              -storepass:env ANDROID_KEY_PASSWORD >/dev/null 2>&1; then
-            echo '::error::Android keystore password or alias validation failed.'
-            exit 1
-          fi
-          check_dir=$(mktemp -d "$RUNNER_TEMP/android-keystore-check.XXXXXX")
-          trap 'rm -rf -- "$check_dir"; unset CHECK_KEYSTORE_PASSWORD' EXIT
-          export CHECK_KEYSTORE_PASSWORD='temporary-ci-validation-only'
-          if ! keytool -importkeystore -noprompt \
-              -srckeystore "$keystore_file" -srcstoretype JKS \
-              -srcstorepass:env ANDROID_KEY_PASSWORD \
-              -srcalias "$ANDROID_KEY_ALIAS" \
-              -srckeypass:env ANDROID_KEY_PASSWORD \
-              -destkeystore "$check_dir/validation.p12" -deststoretype PKCS12 \
-              -deststorepass:env CHECK_KEYSTORE_PASSWORD \
-              -destkeypass:env CHECK_KEYSTORE_PASSWORD >/dev/null 2>&1; then
-            echo '::error::Android private-key password validation failed.'
-            exit 1
-          fi
-          rm -rf -- "$check_dir"
-          trap - EXIT
-          unset CHECK_KEYSTORE_PASSWORD
+      - name: sign Android updates
+        if: matrix.config.release == 'android'
+        working-directory: apps/readest-app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm exec tauri signer sign "Readest_${{ needs.get-release.outputs.release_version }}_${{ matrix.config.arch }}.apk"
 
-          pushd src-tauri/gen/android
-          node <<'NODE'
-          const fs = require('node:fs');
-
-          function escapeJavaProperty(value) {
-            let escaped = '';
-            for (let index = 0; index < value.length; index += 1) {
-              const char = value[index];
-              const code = value.charCodeAt(index);
-              if (char === '\\') escaped += '\\\\';
-              else if (char === '\t') escaped += '\\t';
-              else if (char === '\n') escaped += '\\n';
-              else if (char === '\r') escaped += '\\r';
-              else if (char === '\f') escaped += '\\f';
-              else if (char === ' ' && index === 0) escaped += '\\ ';
-              else if ('=:#!'.includes(char)) escaped += `\\${char}`;
-              else if (code < 0x20 || code > 0x7e) escaped += `\\u${code.toString(16).padStart(4, '0')}`;
-              else escaped += char;
-            }
-            return escaped;
-          }
-
-          const properties = [
-            ['keyAlias', process.env.ANDROID_KEY_ALIAS],
-            ['password', process.env.ANDROID_KEY_PASSWORD],
-            ['storeFile', process.env.ANDROID_KEYSTORE_PATH],
-          ];
-          if (properties.some(([, value]) => typeof value !== 'string' || value.length === 0)) {
-            throw new Error('Android signing configuration is incomplete.');
-          }
-          const contents = properties
-            .map(([key, value]) => `${key}=${escapeJavaProperty(value)}`)
-            .join('\n') + '\n';
-          fs.writeFileSync('keystore.properties', contents, { mode: 0o600 });
-          NODE
-          chmod 600 keystore.properties
-          popd
-
-          version=${{ needs.get-release.outputs.release_version }}
-          apk=Readest_${version}_${{ matrix.config.arch }}.apk
-          pnpm tauri android build ${{ matrix.config.android_args }}
-          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk $apk
-
-          # Sentry symbolicates Rust panics from these: the APK ships the
-          # library stripped (see gen/android/app/build.gradle.kts), while
-          # `target/` keeps the unstripped copy. Crash reporting must never
-          # fail a build, and forks have no token.
+      - name: upload Android debug symbols
+        if: matrix.config.release == 'android'
+        working-directory: apps/readest-app
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
           if [ -n "$SENTRY_AUTH_TOKEN" ]; then
             pnpm exec sentry-cli debug-files upload --org readest --project readest \
               ../../target/*/release/libreadestlib.so || echo "::warning::Sentry debug file upload failed"
           fi
 
-          echo "Uploading $apk to GitHub release"
-          ../../.github/scripts/retry.sh gh release upload ${{ needs.get-release.outputs.release_tag }} $apk --clobber
-          echo "Uploading signature to GitHub release"
-          pnpm tauri signer sign $apk
-          ../../.github/scripts/retry.sh gh release upload ${{ needs.get-release.outputs.release_tag }} $apk.sig --clobber
+      - name: upload Android package and signature
+        if: matrix.config.release == 'android'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
+          APK: apps/readest-app/Readest_${{ needs.get-release.outputs.release_version }}_${{ matrix.config.arch }}.apk
+        run: bash "$GRATIS_SCRIPTS/retry.sh" gh release upload "$RELEASE_TAG" "$APK" "$APK.sig" --clobber
 
       - name: attest Android apk
         if: matrix.config.release == 'android'
@@ -671,50 +477,26 @@ jobs:
           # bundles CEF into the deb, rpm and (sharun) AppImage.
           tauriScript: pnpm tauri
           releaseId: ${{ needs.get-release.outputs.release_id }}
-          releaseBody: ${{ needs.get-release.outputs.release_note }}
+          # One final job writes latest.json after all platforms have uploaded.
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: true
           args: ${{ matrix.config.release == 'linux' && format('--verbose {0}', matrix.config.args || '') || matrix.config.args || '' }}
           retryAttempts: 2
 
-      - name: build and upload Arch package
+      - name: build Arch Linux package
         if: matrix.config.release == 'linux' && matrix.config.arch == 'x86_64'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PACKAGE_VERSION: ${{ needs.get-release.outputs.release_version }}
           PKG_NAME: gratis-readest
           PKG_DESCRIPTION: 'Gratis Readest ebook reader'
+        run: bash "$GRATIS_SCRIPTS/build-arch.sh" "$GITHUB_WORKSPACE"
+
+      - name: upload Arch Linux package
+        if: matrix.config.release == 'linux' && matrix.config.arch == 'x86_64'
+        env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          mapfile -t debs < <(find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print)
-          [ "${#debs[@]}" -eq 1 ] || { echo '::error::expected one Debian package'; exit 1; }
-          work=$(mktemp -d "$RUNNER_TEMP/arch-package.XXXXXX")
-          cp .github/scripts/PKGBUILD "$work/PKGBUILD"
-          cp "${debs[0]}" "$work/readest.deb"
-          deb_sha=$(sha256sum "$work/readest.deb" | cut -d' ' -f1)
-          echo "Debian source SHA-256: $deb_sha"
-          docker run --rm \
-            -v "$work:/work" -w /work \
-            -e PACKAGE_VERSION -e PKG_NAME -e PKG_DESCRIPTION -e GITHUB_RUN_NUMBER -e GITHUB_RUN_ATTEMPT -e DEB_SHA256="$deb_sha" \
-            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            archlinux@sha256:bddb91b7a73f31ed6be307fc8ec75e5dd59ff8ccf6c5a1bbb8205f14702c6b4a \
-            bash -euo pipefail -c '
-              pacman -Syu --noconfirm --needed base-devel
-              getent group "$HOST_GID" >/dev/null || groupadd -g "$HOST_GID" builder
-              useradd -m -u "$HOST_UID" -g "$HOST_GID" builder
-              runuser -u builder -- makepkg --nodeps --noconfirm
-              mapfile -t packages < <(find /work -maxdepth 1 -name "*.pkg.tar.zst" -type f)
-              [ "${#packages[@]}" -eq 1 ]
-              pacman -U --noconfirm "${packages[0]}"
-              pacman -Qi gratis-readest
-              cef=$(find /usr -name libcef.so -type f -print -quit)
-              [ -n "$cef" ]
-              ldd "$cef" | tee /tmp/cef-ldd
-              ! grep -q "not found" /tmp/cef-ldd
-            '
-          mapfile -t packages < <(find "$work" -maxdepth 1 -name '*.pkg.tar.zst' -type f)
-          [ "${#packages[@]}" -eq 1 ] || { echo '::error::expected one Arch package'; exit 1; }
-          cp "${packages[0]}" "$GITHUB_WORKSPACE/"
-          gh release upload "$RELEASE_TAG" "$GITHUB_WORKSPACE/$(basename "${packages[0]}")" --clobber
+        run: bash "$GRATIS_SCRIPTS/retry.sh" gh release upload "$RELEASE_TAG" ./*.pkg.tar.zst --clobber
 
       - name: attest Arch package
         if: matrix.config.release == 'linux' && matrix.config.arch == 'x86_64'
@@ -757,51 +539,31 @@ jobs:
         with:
           subject-path: ${{ join(fromJSON(steps.tauri.outputs.artifactPaths), fromJSON('"\n"')) }}
 
-      - name: build and upload portable binaries (Windows only)
-        if: matrix.config.os == 'windows-latest'
+      - name: build portable executable
+        id: portable
+        if: matrix.config.release == 'windows'
+        shell: bash
+        timeout-minutes: 30
+        run: bash "$GRATIS_SCRIPTS/build-portable.sh" "${{ matrix.config.rust_target }}"
+
+      - name: sign portable update
+        if: matrix.config.release == 'windows'
+        shell: bash
+        working-directory: apps/readest-app
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          FILE: ${{ steps.portable.outputs.file }}
+        run: pnpm exec tauri signer sign "../../$FILE"
+
+      - name: upload portable executable and signature
+        if: matrix.config.release == 'windows'
         shell: bash
-        run: |
-          echo "Building Portable Binaries"
-          pushd apps/readest-app/
-          echo "NEXT_PUBLIC_PORTABLE_APP=true" >> .env.local
-          pnpm tauri build ${{ matrix.config.args }}
-
-          popd
-          echo "Uploading Portable Binaries"
-          arch=${{ matrix.config.arch }}
-          version=${{ needs.get-release.outputs.release_version }}
-
-          if [ "$arch" = "x86_64" ]; then
-            bin_file="Readest_${version}_x64-portable.exe"
-          elif [ "$arch" = "aarch64" ]; then
-            bin_file="Readest_${version}_arm64-portable.exe"
-          else
-            echo "Unknown architecture: $arch"
-            exit 1
-          fi
-
-          exe_file=$(find "target/${{ matrix.config.rust_target }}/release" -maxdepth 1 -type f -iname '*.exe' -print -quit)
-          [ -n "$exe_file" ] || { echo "::error::portable executable is missing"; exit 1; }
-          # Browsers on Windows won't download zip files that contain exe files
-          # so upload the exe files instead. This is totally stupid.
-          # powershell.exe -Command "Compress-Archive -Path $exe_file -DestinationPath $bin_file -Force"
-          cp "$exe_file" "$bin_file"
-
-          echo "Uploading $bin_file to GitHub release"
-          .github/scripts/retry.sh gh release upload ${{ needs.get-release.outputs.release_tag }} $bin_file --clobber
-
-          echo "Signing portable binary"
-          pushd apps/readest-app/
-          pnpm tauri signer sign "../../$bin_file"
-          popd
-          echo "Uploading signature to GitHub release"
-          .github/scripts/retry.sh gh release upload ${{ needs.get-release.outputs.release_tag }} $bin_file.sig --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
+          FILE: ${{ steps.portable.outputs.file }}
+        run: bash "$GRATIS_SCRIPTS/retry.sh" gh release upload "$RELEASE_TAG" "$FILE" "$FILE.sig" --clobber
 
       # The portable rebuild above is not produced by tauri-action, so it is not
       # covered by the "attest desktop bundles" step; attest it here. Exactly one
@@ -812,70 +574,6 @@ jobs:
         with:
           subject-path: Readest_*-portable.exe
 
-  # Merge mobile, portable Windows, and Linux AppImage updater entries once all builds finish.
-  update-android-latest-json:
-    needs: [get-release, build-tauri]
-    if: needs.get-release.outputs.release_ready == 'true' && needs.build-tauri.result == 'success'
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.get-release.outputs.source_sha }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - name: assemble Android and portable updater entries
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
-          RELEASE_ID: ${{ needs.get-release.outputs.release_id }}
-          RELEASE_VERSION: ${{ needs.get-release.outputs.release_version }}
-        run: |
-          set -euo pipefail
-          gh release download "$RELEASE_TAG" --pattern latest.json --clobber
-          jq -e --arg version "$RELEASE_VERSION" '.version == $version and (.platforms | type == "object")' latest.json >/dev/null
-          gh release download "$RELEASE_TAG" --pattern '*.sig' --clobber
-
-          for arch in arm64 armv7 legacy; do
-            apk="Readest_${RELEASE_VERSION}_${arch}.apk"
-            sig=$(cat "${apk}.sig")
-            jq --arg url "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}/${apk}" \
-              --arg sig "$sig" --arg key "android-${arch}" \
-              '.platforms[$key] = {signature:$sig,url:$url}' latest.json > latest.tmp
-            mv latest.tmp latest.json
-          done
-          jq '.platforms["android-universal"] = .platforms["android-armv7"]' latest.json > latest.tmp
-          mv latest.tmp latest.json
-
-          for arch in x64 arm64; do
-            if [ "$arch" = x64 ]; then key=windows-x86_64-portable; else key=windows-aarch64-portable; fi
-            binary="Readest_${RELEASE_VERSION}_${arch}-portable.exe"
-            sig=$(cat "${binary}.sig")
-            jq --arg url "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}/${binary}" \
-              --arg sig "$sig" --arg key "$key" \
-              '.platforms[$key] = {signature:$sig,url:$url}' latest.json > latest.tmp
-            mv latest.tmp latest.json
-          done
-
-          mapfile -t assets < <(gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets" --jq '.[].name')
-          for arch in amd64 aarch64; do
-            suffix="_${arch}.AppImage"
-            matches=()
-            for asset in "${assets[@]}"; do
-              if [[ "$asset" == *"$suffix" ]]; then matches+=("$asset"); fi
-            done
-            [ "${#matches[@]}" -eq 1 ] || { echo "::error::expected one ${arch} AppImage"; exit 1; }
-            name=${matches[0]}
-            if [ "$arch" = amd64 ]; then key=linux-x86_64-appimage; else key=linux-aarch64-appimage; fi
-            jq --arg url "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}/${name}" --arg key "$key" \
-              '.platforms[$key] = {url:$url}' latest.json > latest.tmp
-            mv latest.tmp latest.json
-          done
-
-          gh release upload "$RELEASE_TAG" latest.json --clobber
   finalize-release:
     needs:
       - get-release
@@ -884,101 +582,28 @@ jobs:
       - build-crosspoint-plugin
       - build-browser-extension
       - build-tauri
-      - update-android-latest-json
-    if: >-
-      !cancelled() &&
-      needs.get-release.outputs.release_ready == 'true' &&
-      needs.build-tauri.result == 'success' &&
-      needs.update-android-latest-json.result == 'success' &&
-      (
-        (
-          needs.get-release.outputs.android_only_resume == 'true' &&
-          needs.build-koreader-plugin.result == 'skipped' &&
-          needs.build-calibre-plugin.result == 'skipped' &&
-          needs.build-crosspoint-plugin.result == 'skipped' &&
-          needs.build-browser-extension.result == 'skipped'
-        ) || (
-          needs.get-release.outputs.android_only_resume != 'true' &&
-          needs.build-koreader-plugin.result == 'success' &&
-          needs.build-calibre-plugin.result == 'success' &&
-          needs.build-crosspoint-plugin.result == 'success' &&
-          needs.build-browser-extension.result == 'success'
-        )
-      )
+    if: needs.get-release.outputs.release_ready == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.get-release.outputs.source_sha }}
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - name: verify release tag
+      - name: validate assets, write updater manifest and publish draft
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
-          SOURCE_SHA: ${{ needs.get-release.outputs.source_sha }}
-        run: bash .github/scripts/check-release-tag.sh "$RELEASE_TAG" "$SOURCE_SHA" --must-exist
-
-      - name: upload release notes asset
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
-        run: gh release upload "$RELEASE_TAG" apps/readest-app/release-notes.json --clobber
-
-      - name: verify draft assets and updater manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ needs.get-release.outputs.release_id }}
           RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.get-release.outputs.release_version }}
-        run: |
-          set -euo pipefail
-          gh release download "$RELEASE_TAG" --pattern latest.json --clobber
-          jq -e --arg version "$RELEASE_VERSION" '
-            .version == $version and
-            (.platforms | type == "object") and
-            (.platforms as $p |
-              all(["android-arm64", "android-armv7", "android-legacy", "android-universal", "windows-x86_64", "windows-aarch64", "windows-x86_64-portable", "windows-aarch64-portable", "linux-x86_64-appimage", "linux-aarch64-appimage"][]; . as $key | ($p[$key].url | type == "string")) and
-              all(["android-arm64", "android-armv7", "android-legacy", "android-universal", "windows-x86_64", "windows-aarch64", "windows-x86_64-portable", "windows-aarch64-portable"][]; . as $key | ($p[$key].signature | type == "string")))
-          ' latest.json >/dev/null
-
-          mapfile -t assets < <(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq '.[].name')
-          require_asset() {
-            printf '%s\n' "${assets[@]}" | grep -Fxq "$1" || { echo "::error::missing release asset: $1"; exit 1; }
-          }
-          require_asset "release-notes.json"
-          for arch in arm64 armv7 legacy; do
-            require_asset "Readest_${RELEASE_VERSION}_${arch}.apk"
-            require_asset "Readest_${RELEASE_VERSION}_${arch}.apk.sig"
-          done
-          for arch in x64 arm64; do
-            require_asset "Gratis.Readest_${RELEASE_VERSION}_${arch}-setup.exe"
-            require_asset "Gratis.Readest_${RELEASE_VERSION}_${arch}-setup.exe.sig"
-            require_asset "Readest_${RELEASE_VERSION}_${arch}-portable.exe"
-            require_asset "Readest_${RELEASE_VERSION}_${arch}-portable.exe.sig"
-          done
-          mapfile -t arch_packages < <(printf '%s\n' "${assets[@]}" | grep -E "^gratis-readest-${RELEASE_VERSION}-.*-x86_64\\.pkg\\.tar\\.zst$" || true)
-          [ "${#arch_packages[@]}" -eq 1 ] || { echo '::error::expected exactly one stable Arch package'; exit 1; }
-          appimages=$(printf '%s\n' "${assets[@]}" | grep -Ec '\.AppImage$' || true)
-          debs=$(printf '%s\n' "${assets[@]}" | grep -Ec '\.deb$' || true)
-          rpms=$(printf '%s\n' "${assets[@]}" | grep -Ec '\.rpm$' || true)
-          [ "$appimages" -ge 2 ] && [ "$debs" -ge 2 ] && [ "$rpms" -ge 2 ] \
-            || { echo '::error::Linux x86_64/aarch64 bundles are incomplete'; exit 1; }
-
-      - name: publish validated release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
           SOURCE_SHA: ${{ needs.get-release.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          bash .github/scripts/check-release-tag.sh "$RELEASE_TAG" "$SOURCE_SHA" --must-exist
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest
+        run: python3 .github/scripts/finalize_release.py
 
   upload-to-r2:
-    needs: [get-release, build-tauri, update-android-latest-json]
+    needs: [get-release, build-tauri, finalize-release]
     if: github.repository == 'readest/readest'
     permissions:
       contents: read
