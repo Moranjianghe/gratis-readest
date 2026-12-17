@@ -1,3 +1,4 @@
+import { isBookOrbitSyncedBook } from '@/services/bookorbit/librarySync';
 import { Book, BooksGroup, ReadingStatus } from '@/types/book';
 import {
   LibraryGroupByType,
@@ -16,7 +17,7 @@ import {
   isCurrentlyReadingBook,
   isLastNameFirst,
 } from '@/utils/book';
-import { matchesFieldedQuery, parseFieldedQuery } from './fieldedQuery';
+import { matchesFieldedQuery, parseFieldedQuery, regexMatcher } from './fieldedQuery';
 import { getBookshelfField, textList } from '@/services/bookshelves/fields';
 import { code6392to6391, normalizedLangCode } from '@/utils/lang';
 import { md5Fingerprint } from '@/utils/md5';
@@ -280,13 +281,14 @@ export const selectAbsOfflineBooks = (
  * copy to download again.
  */
 export const canRemoveFromDeviceOnly = (book: Book): boolean =>
-  (!!book.downloadedAt && !!book.uploadedAt) || !!book.absDownloadedAt;
+  (!!book.downloadedAt && (!!book.uploadedAt || isBookOrbitSyncedBook(book))) ||
+  !!book.absDownloadedAt;
 
 // Calibre custom column names and values, flattened for searching (#4811).
 const getCalibreColumnsText = (item: Book) =>
-  (item.metadata?.calibreColumns ?? [])
-    .map(({ name, value }) => `${name} ${Array.isArray(value) ? value.join(' ') : value}`)
-    .join(' ');
+  item.metadata?.calibreColumns
+    ?.map(({ name, value }) => `${name} ${Array.isArray(value) ? value.join(' ') : value}`)
+    .join(' ') ?? '';
 
 const normalizeValues = (values: string[]): string[] => [
   ...new Set(values.map((value) => value.trim()).filter(Boolean)),
@@ -336,7 +338,9 @@ export const applyBookTagEdits = (
   });
 
 const getBookValuesText = (book: Book): string =>
-  [...getBookTags(book), ...getBookSubjects(book)].join(' ');
+  book.tags?.length || book.metadata?.subject
+    ? [...getBookTags(book), ...getBookSubjects(book)].join(' ')
+    : '';
 
 const present = (...values: (string | undefined | null)[]): string[] =>
   values.filter((value): value is string => !!value);
@@ -426,45 +430,22 @@ const getBookFieldValues = (book: Book, field: string | null): string[] => {
  * plain search below.
  */
 export const createBookFilter = (queryTerm: string | null) => {
-  const fielded = queryTerm ? parseFieldedQuery(queryTerm) : null;
-  if (!fielded) return createPlainBookFilter(queryTerm);
-  return (item: Book): boolean =>
-    !item.deletedAt && matchesFieldedQuery(fielded, (field) => getBookFieldValues(item, field));
-};
-
-const createPlainBookFilter = (queryTerm: string | null) => (item: Book) => {
-  if (!queryTerm) return true;
-  if (item.deletedAt) return false;
-  let searchTerm: RegExp;
-  try {
-    searchTerm = new RegExp(queryTerm, 'i');
-  } catch {
-    const lowerQuery = queryTerm.toLowerCase();
-    const title = formatTitle(item.title).toLowerCase();
-    const authors = formatAuthors(item.author).toLowerCase();
-
-    return (
-      title.includes(lowerQuery) ||
-      authors.includes(lowerQuery) ||
-      item.format.toLowerCase().includes(lowerQuery) ||
-      (item.groupName && item.groupName.toLowerCase().includes(lowerQuery)) ||
-      (item.metadata?.description &&
-        item.metadata.description.toLowerCase().includes(lowerQuery)) ||
-      getBookValuesText(item).toLowerCase().includes(lowerQuery) ||
-      getCalibreColumnsText(item).toLowerCase().includes(lowerQuery)
-    );
+  if (!queryTerm) return () => true;
+  const fielded = parseFieldedQuery(queryTerm);
+  if (fielded) {
+    return (item: Book) =>
+      !item.deletedAt && matchesFieldedQuery(fielded, (field) => getBookFieldValues(item, field));
   }
-  const title = formatTitle(item.title);
-  const authors = formatAuthors(item.author);
-  return (
-    searchTerm.test(title) ||
-    searchTerm.test(authors) ||
-    searchTerm.test(item.format) ||
-    (item.groupName && searchTerm.test(item.groupName)) ||
-    (item.metadata?.description && searchTerm.test(item.metadata?.description)) ||
-    searchTerm.test(getBookValuesText(item)) ||
-    searchTerm.test(getCalibreColumnsText(item))
-  );
+  const matches = regexMatcher(queryTerm);
+  return (item: Book) =>
+    !item.deletedAt &&
+    (matches(formatTitle(item.title)) ||
+      matches(formatAuthors(item.author)) ||
+      matches(item.format) ||
+      (item.groupName && matches(item.groupName)) ||
+      (item.metadata?.description && matches(item.metadata.description)) ||
+      matches(getBookValuesText(item)) ||
+      matches(getCalibreColumnsText(item)));
 };
 
 /**
@@ -1424,7 +1405,8 @@ export const getBookContextMenuItemIds = (
   // share dialog uploads before it can hand out a link (issue #5307).
   if (!isFeedBook(book)) {
     if (book.uploadedAt && !book.downloadedAt) ids.push('download');
-    if (!book.uploadedAt && book.downloadedAt) ids.push('upload');
+    // A BookOrbit book stays out of cloud storage: the server holds the file.
+    if (!book.uploadedAt && book.downloadedAt && !isBookOrbitSyncedBook(book)) ids.push('upload');
     // Share is offered for any local-or-uploaded book; the dialog uploads first
     // if the book hasn't been pushed yet.
     if (book.downloadedAt || book.uploadedAt) ids.push('share');

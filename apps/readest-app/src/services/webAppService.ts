@@ -1,5 +1,6 @@
 import { FileSystem, BaseDir, AppPlatform, ResolvedPath, FileItem } from '@/types/system';
 import { DatabaseOpts, DatabaseService } from '@/types/database';
+import type { Book } from '@/types/book';
 import { SchemaType } from '@/services/database/migrate';
 import { getOSPlatform, isValidURL } from '@/utils/misc';
 import { isSafariBrowser } from '@/utils/ua';
@@ -8,7 +9,8 @@ import { RemoteFile } from '@/utils/file';
 import { removeEntryWhenUnlocked } from '@/utils/opfs';
 import { detectViewTransitionGroup, detectViewTransitionsAPI } from '@/utils/viewTransition';
 import { isPWA } from './environment';
-import { BaseAppService } from './appService';
+import { openBookExport } from './bookService';
+import { BaseAppService, type SaveFileOptions } from './appService';
 import {
   DATA_SUBDIR,
   LOCAL_BOOKS_SUBDIR,
@@ -75,6 +77,22 @@ function openIndexedDB() {
     connection = undefined;
   });
   return opening;
+}
+
+async function updateStoredFiles(write: (store: IDBObjectStore) => void) {
+  const db = await openIndexedDB();
+  return new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction('files', 'readwrite');
+    write(transaction.objectStore('files'));
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+function deleteStoredFiles(...keys: (string | IDBKeyRange)[]) {
+  return updateStoredFiles((store) => {
+    for (const key of keys) store.delete(key);
+  });
 }
 
 const indexedDBFileSystem: Omit<FileSystem, 'copyFile'> = {
@@ -159,58 +177,22 @@ const indexedDBFileSystem: Omit<FileSystem, 'copyFile'> = {
   },
   async writeFile(path: string, base: BaseDir, content: string | ArrayBuffer | File) {
     const { fp } = this.resolvePath(path, base);
-    if (content instanceof File) {
-      content = await content.arrayBuffer();
-    }
-    const db = await openIndexedDB();
-    return new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction('files', 'readwrite');
-      const store = transaction.objectStore('files');
-
-      store.put({ path: fp, content });
-
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
-    });
+    const data = content instanceof File ? await content.arrayBuffer() : content;
+    return updateStoredFiles((store) => store.put({ path: fp, content: data }));
   },
-  async removeFile(path: string, base: BaseDir) {
-    const { fp } = this.resolvePath(path, base);
-    const db = await openIndexedDB();
-
-    return new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction('files', 'readwrite');
-      const store = transaction.objectStore('files');
-
-      store.delete(fp);
-
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
-    });
+  removeFile(path: string, base: BaseDir) {
+    return deleteStoredFiles(this.resolvePath(path, base).fp);
   },
   async createDir(path: string, base: BaseDir) {
     return await this.writeFile(path, base, '');
   },
-  async removeDir(path: string, base: BaseDir) {
+  removeDir(path: string, base: BaseDir) {
     const { fp } = this.resolvePath(path, base);
-    const db = await openIndexedDB();
-
-    return new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction('files', 'readwrite');
-      const store = transaction.objectStore('files');
-      const request = store.getAll();
-
-      request.onsuccess = () => {
-        const files = request.result as { path: string }[];
-        files.forEach((file) => {
-          if (file.path.startsWith(fp)) {
-            store.delete(file.path);
-          }
-        });
-      };
-
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
-    });
+    if (!fp) return deleteStoredFiles(IDBKeyRange.lowerBound(''));
+    const dir = fp.replace(/\/$/, '');
+    // Delete the marker and its descendants without reading any book bytes.
+    // '0' immediately follows '/' in key order, so a sibling like book0 survives.
+    return deleteStoredFiles(fp, IDBKeyRange.bound(`${dir}/`, `${dir}0`, false, true));
   },
   async readDir(path: string, base: BaseDir) {
     const { fp } = this.resolvePath(path, base);
@@ -250,13 +232,9 @@ const indexedDBFileSystem: Omit<FileSystem, 'copyFile'> = {
   async exists(path: string, base: BaseDir) {
     const { fp } = this.resolvePath(path, base);
     const db = await openIndexedDB();
-
     return new Promise<boolean>((resolve, reject) => {
-      const transaction = db.transaction('files', 'readonly');
-      const store = transaction.objectStore('files');
-      const request = store.get(fp);
-
-      request.onsuccess = () => resolve(!!request.result);
+      const request = db.transaction('files').objectStore('files').getKey(fp);
+      request.onsuccess = () => resolve(request.result !== undefined);
       request.onerror = () => reject(request.error);
     });
   },
@@ -380,19 +358,26 @@ const writeWebFile = async (path: string, base: BaseDir, content: string | Array
   // would otherwise delete the file another write just saved there.
   await navigator.locks.request(`opfs:${fp}`, async () => {
     const dir = await getOpfsDir(root, segments, true);
-    const existed = await dir.getFileHandle(name).then(
-      () => true,
-      () => false,
-    );
-    const handle = await dir.getFileHandle(name, { create: true });
+    const existing = await dir.getFileHandle(name).catch((error) => {
+      if (error.name !== 'NotFoundError') throw error;
+    });
+    const handle = existing ?? (await dir.getFileHandle(name, { create: true }));
     try {
-      // A File streams from disk, and a RemoteFile has its bytes only in stream().
-      // The writable replaces the old file only once it closes.
-      const source = content instanceof File ? content.stream() : new Blob([content]).stream();
-      await source.pipeTo(await handle.createWritable());
+      // Chromium copies a local File faster in one write. Firefox streams faster,
+      // and a RemoteFile has its bytes only in stream(). The writable replaces the
+      // old file only once it closes, and a failed write lets go of the file.
+      const localFile = content instanceof File && content.stream === File.prototype.stream;
+      if (localFile && navigator.userAgent.includes('Chrome/')) {
+        const writable = await handle.createWritable();
+        await writable.write(content);
+        await writable.close();
+      } else {
+        const source = content instanceof File ? content.stream() : new Blob([content]).stream();
+        await source.pipeTo(await handle.createWritable());
+      }
     } catch (error) {
       // An empty new file would pass exists() and hide a copy in IndexedDB.
-      if (!existed) await removeEntryWhenUnlocked(dir, name);
+      if (!existing) await removeEntryWhenUnlocked(dir, name);
       throw error;
     }
   });
@@ -527,17 +512,17 @@ export class WebAppService extends BaseAppService {
     throw new Error('selectFiles is not supported in browser');
   }
 
+  override async exportBook(book: Book) {
+    const { source, file, filename, mimeType } = await openBookExport(this.fs, book);
+    // RemoteFile fetches its contents on demand. A local File is already a Blob.
+    const content = source.kind === 'url' ? await file.arrayBuffer() : file;
+    return this.saveFile(filename, content, { mimeType });
+  }
+
   async saveFile(
     filename: string,
-    content: string | ArrayBuffer | null,
-    options?: {
-      filePath?: string;
-      mimeType?: string;
-      share?: boolean;
-      // Web ignores `sharePosition` — `navigator.share()` anchors itself
-      // natively to the calling element on Safari / iOS.
-      sharePosition?: { x: number; y: number; preferredEdge?: 'top' | 'bottom' | 'left' | 'right' };
-    },
+    content: string | ArrayBuffer | File | null,
+    options?: SaveFileOptions,
   ): Promise<boolean> {
     const mimeType = options?.mimeType || 'application/octet-stream';
     // Web has no filesystem path to read from, so `null` content (only the
