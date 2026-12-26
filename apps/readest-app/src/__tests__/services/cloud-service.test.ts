@@ -234,6 +234,13 @@ describe('cloudService', () => {
         );
       });
 
+      test('removes what an open kept for the next one (the parsed EPUB, prepared sections)', async () => {
+        const book = createMockBook();
+        await deleteBook(mockFs, book, 'purge');
+
+        expect(mockFs.removeDir).toHaveBeenCalledWith(`book-cache/${book.hash}`, 'Cache', true);
+      });
+
       test('does not remove the managed book file individually (the dir wipe covers it)', async () => {
         const book = createMockBook();
         await deleteBook(mockFs, book, 'purge');
@@ -281,12 +288,14 @@ describe('cloudService', () => {
 
       test('does not throw when the directory does not exist', async () => {
         vi.mocked(mockFs.exists).mockResolvedValue(false);
+        // as the native file system does for a missing directory
+        vi.mocked(mockFs.removeDir).mockRejectedValue(new Error('No such file or directory'));
         const book = createMockBook({ downloadedAt: 12345 });
 
         await deleteBook(mockFs, book, 'purge');
 
         expect(mockFs.readDir).not.toHaveBeenCalled();
-        expect(mockFs.removeDir).not.toHaveBeenCalled();
+        expect(mockFs.removeDir).not.toHaveBeenCalledWith(book.hash, 'Books', true);
         expect(book.downloadedAt).toBeNull();
       });
     });
@@ -322,16 +331,27 @@ describe('cloudService', () => {
         expect(deleteCloudFile).toHaveBeenCalledTimes(2);
       });
 
-      test('does not throw when cloud delete fails', async () => {
+      test('leaves the book file, which uploadedAt stands for, when its cover cannot be deleted', async () => {
         const { deleteFile: deleteCloudFile } = await import('@/libs/storage');
-        vi.mocked(deleteCloudFile).mockImplementation(() => {
-          throw new Error('network error');
+        vi.mocked(deleteCloudFile).mockImplementation(async (path) => {
+          if (path.endsWith('cover.png')) throw new Error('network error');
         });
         const book = createMockBook({ uploadedAt: 1000 });
 
-        // Should not throw
-        await deleteBook(mockFs, book, 'cloud');
-        expect(book.uploadedAt).toBeNull();
+        await expect(deleteBook(mockFs, book, 'cloud')).rejects.toThrow('network error');
+        expect(vi.mocked(deleteCloudFile).mock.calls.map(([path]) => path)).toEqual([
+          expect.stringMatching(/cover\.png$/),
+        ]);
+        vi.mocked(deleteCloudFile).mockReset();
+      });
+
+      test('fails and keeps uploadedAt when a cloud file cannot be deleted', async () => {
+        const { deleteFile: deleteCloudFile } = await import('@/libs/storage');
+        vi.mocked(deleteCloudFile).mockRejectedValueOnce(new Error('network error'));
+        const book = createMockBook({ uploadedAt: 1000 });
+
+        await expect(deleteBook(mockFs, book, 'cloud')).rejects.toThrow('network error');
+        expect(book.uploadedAt).toBe(1000);
       });
     });
 

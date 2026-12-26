@@ -11,10 +11,11 @@ vi.mock('@/store/themeStore', () => ({
 }));
 
 vi.mock('@/store/readerStore', () => ({
-  useReaderStore: () => ({
+  useReaderStore: storeHook(() => ({
+    viewStates: {},
     hoveredBookKey: '',
     getViewSettings: () => ({ isEink: false, rtl: false, ...viewSettings }),
-  }),
+  })),
 }));
 
 const viewSettings: Record<string, unknown> = {};
@@ -87,6 +88,18 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
   ),
 }));
 
+const speakerSearch = vi.hoisted(() => ({ asked: vi.fn(), ended: vi.fn() }));
+vi.mock('@/app/reader/components/tts/useSpeakerSearch', async () => {
+  const { useEffect } = await import('react');
+  return {
+    useSpeakerSearch: (...args: unknown[]) => {
+      speakerSearch.asked(...args);
+      useEffect(() => () => speakerSearch.ended(), []);
+      return { service: 'My Model', running: true, onToggle: () => {} };
+    },
+  };
+});
+
 vi.mock('@/app/reader/components/tts/TTSPlayerSheet', () => ({
   __esModule: true,
   default: ({
@@ -94,12 +107,14 @@ vi.mock('@/app/reader/components/tts/TTSPlayerSheet', () => ({
     activeSectionIndex,
     clientsReady,
     skipInterval,
+    speakerSearch,
     onClose,
   }: {
     isOpen: boolean;
     activeSectionIndex: number | null;
     clientsReady: boolean;
     skipInterval?: number;
+    speakerSearch?: { service: string };
     onClose: () => void;
   }) =>
     isOpen ? (
@@ -108,6 +123,7 @@ vi.mock('@/app/reader/components/tts/TTSPlayerSheet', () => ({
         data-active-section={activeSectionIndex}
         data-skip={skipInterval ?? 'none'}
         data-ready={String(clientsReady)}
+        data-search={speakerSearch?.service}
         onClick={onClose}
       />
     ) : null,
@@ -116,6 +132,14 @@ vi.mock('@/app/reader/components/tts/TTSPlayerSheet', () => ({
 import TTSControl from '@/app/reader/components/tts/TTSControl';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { SystemSettings } from '@/types/settings';
+
+// A store hook called with a selector, or without one for the whole state.
+const { storeHook } = vi.hoisted(() => ({
+  storeHook:
+    <T extends object>(state: () => T) =>
+    (select?: (s: T) => unknown) =>
+      select ? select(state()) : state(),
+}));
 
 const gridInsets = { top: 0, right: 0, bottom: 0, left: 0 };
 
@@ -128,6 +152,7 @@ describe('TTSControl', () => {
       ttsClientsInited: true,
       showIndicator: true,
       showBackToCurrentTTSLocation: false,
+      isTTSActive: true,
       ttsSectionIndex: 2,
       getController: () => null,
       timeoutOption: 0,
@@ -226,6 +251,19 @@ describe('TTSControl', () => {
     render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
     fireEvent.click(screen.getByTestId('mini-player'));
     expect(screen.getByTestId('player-sheet').getAttribute('data-active-section')).toBe('2');
+  });
+
+  test('a search for speakers goes on when the player is closed', () => {
+    const { unmount } = render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+    fireEvent.click(screen.getByTestId('mini-player'));
+    const sheet = screen.getByTestId('player-sheet');
+    expect(sheet.getAttribute('data-search')).toBe('My Model');
+    expect(speakerSearch.asked.mock.lastCall!.slice(0, 3)).toEqual(['b1', true, 2]);
+    fireEvent.click(sheet);
+    expect(screen.queryByTestId('player-sheet')).toBeNull();
+    expect(speakerSearch.ended).not.toHaveBeenCalled();
+    unmount();
+    expect(speakerSearch.ended).toHaveBeenCalledOnce();
   });
 
   test('a saved skip interval reaches both players only while narration supports time skips', () => {

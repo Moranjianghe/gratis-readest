@@ -115,6 +115,7 @@ export interface Collection {
   name: string;
   position?: string;
   total?: string;
+  volume?: string;
 }
 
 const formatLanguageMap = (x: string | LanguageMap, defaultLang = false): string => {
@@ -262,10 +263,43 @@ export const parseSeriesPosition = (position?: string | number): number | undefi
   return Number.isFinite(index) ? index : undefined;
 };
 
-export const formatSeries = (series?: string, seriesIndex?: number) => {
+export const comicSeries = (book: Book) => {
+  if (book.format !== 'CBZ') return;
+  const series = book.metadata?.belongsTo?.series;
+  return Array.isArray(series) ? series[0] : series;
+};
+
+/** The number printed on a comic, such as `12a`, until its series index is edited. */
+export const printedNumber = (book: Book) => {
+  const position = comicSeries(book)?.position;
+  const edited = parseSeriesPosition(position) !== parseSeriesPosition(book.metadata?.seriesIndex);
+  return (!edited && typeof position === 'string' && position.trim()) || undefined;
+};
+
+export const seriesLabel = (book: Book) =>
+  printedNumber(book) ?? getSeriesIndex(book.metadata?.seriesIndex);
+
+const chapterOrder = new Intl.Collator(undefined, { numeric: true });
+
+export const compareComicChapters = (a: Book, b: Book, missingIndex = Infinity) => {
+  const left = comicSeries(a);
+  const right = comicSeries(b);
+  // Chapters not collected in a volume yet follow the volumes.
+  const volume =
+    Number(!left?.volume) - Number(!right?.volume) ||
+    chapterOrder.compare(left?.volume ?? '', right?.volume ?? '');
+  if (volume) return volume;
+  const first = parseSeriesPosition(a.metadata?.seriesIndex) ?? missingIndex;
+  const second = parseSeriesPosition(b.metadata?.seriesIndex) ?? missingIndex;
+  return first === second
+    ? chapterOrder.compare(left?.position ?? '', right?.position ?? '')
+    : first - second;
+};
+
+export const formatSeries = (series?: string, seriesIndex?: number, position?: string) => {
   const name = series?.trim();
   if (!name) return '';
-  const index = getSeriesIndex(seriesIndex);
+  const index = position ?? getSeriesIndex(seriesIndex);
   return index !== undefined ? `${name} #${index}` : name;
 };
 
@@ -313,6 +347,21 @@ export const getPrimaryLanguage = (lang: string | string[] | undefined) => {
     return code6392to6391(normalizedLang) || normalizedLang;
   }
   return 'en';
+};
+
+/**
+ * True when the book has a language its file doesn't declare: one the reader
+ * entered in Book Details, or one from a catalog.
+ */
+export const isBookLanguageSet = (
+  book: Pick<Book, 'metadata'>,
+  fileLanguage: string | string[] | undefined,
+): boolean => {
+  const language = book.metadata?.language;
+  return (
+    isValidLang(Array.isArray(language) ? language[0] : language) &&
+    String(language) !== String(fileLanguage)
+  );
 };
 
 /** The languages a book declares, when it declares more than one. */
@@ -404,7 +453,7 @@ export const setBookGroup = (
 
 /**
  * Stamp a delete so every device hides the book, erasing its reading progress
- * when the caller asks for a purge.
+ * and status when the caller asks for a purge.
  *
  * `updatedAt` is bumped on purpose here, unlike the group/metadata/cover clocks
  * (#6414): the cloud merge is whole-row last-write-wins, and a delete used to
@@ -427,7 +476,13 @@ export const markBookDeleted = (book: Book, deletedAt: number, purge: boolean) =
   // lowering it would hand the merge back to the cloud row (ties go to it).
   book.updatedAt = Math.max(deletedAt, (book.updatedAt ?? 0) + 1);
   // null (not undefined, which JSON drops) clears it in the cloud too (#6532).
-  if (purge) book.progress = null;
+  if (purge) {
+    book.progress = null;
+    // The status merges on its own clock (#4634): without a newer stamp, a peer
+    // or the cloud row hands it back.
+    book.readingStatus = undefined;
+    book.readingStatusUpdatedAt = Math.max(deletedAt, (book.readingStatusUpdatedAt ?? 0) + 1);
+  }
 };
 
 /**

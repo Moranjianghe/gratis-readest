@@ -1,5 +1,6 @@
 import type { Locator, Page } from '@playwright/test';
 import { BasePage } from './BasePage';
+import { APP_DATA_SUBDIR } from '../../src/config/appConfig';
 
 /**
  * The library page (`/library`, also rendered at `/`).
@@ -46,14 +47,14 @@ export class LibraryPage extends BasePage {
   }
 
   /**
-   * Import a book file via the empty-state "Import Books" button, which opens
-   * the same import menu as the library header "+" button.
+   * Import a book file, or several, via the empty-state "Import Books" button,
+   * which opens the same import menu as the library header "+" button.
    *
    * The file `<input>` is created off-DOM (see `useFileSelector.selectFileWeb`),
    * so a `filechooser` event must be awaited rather than locating an
    * `<input type="file">`.
    */
-  async importBook(filePath: string): Promise<void> {
+  async importBook(filePath: string | string[]): Promise<void> {
     await this.emptyStateImportButton.click();
     await this.localFileImportItem.waitFor({ state: 'visible' });
 
@@ -61,6 +62,57 @@ export class LibraryPage extends BasePage {
     await this.localFileImportItem.click();
     const chooser = await chooserPromise;
     await chooser.setFiles(filePath);
+  }
+
+  /**
+   * The books in the saved library. An imported book's card shows before the
+   * library is saved, so wait for the book here before loading another page.
+   * The Books folder lives under APP_DATA_SUBDIR in the origin private file
+   * system, or in IndexedDB where OPFS is unavailable.
+   */
+  savedBooks(): Promise<{ hash: string; groupName?: string }[]> {
+    return this.page.evaluate(async (path): Promise<{ hash: string; groupName?: string }[]> => {
+      const supportsOpfs =
+        typeof FileSystemFileHandle !== 'undefined' &&
+        'createWritable' in FileSystemFileHandle.prototype &&
+        typeof navigator.storage?.getDirectory === 'function';
+      if (supportsOpfs) {
+        let root: FileSystemDirectoryHandle | undefined;
+        try {
+          root = await navigator.storage.getDirectory();
+        } catch {
+          root = undefined;
+        }
+        if (root) {
+          try {
+            const segments = path.split('/');
+            const name = segments.pop()!;
+            let directory = root;
+            for (const segment of segments) directory = await directory.getDirectoryHandle(segment);
+            const file = await (await directory.getFileHandle(name)).getFile();
+            return JSON.parse(await file.text());
+          } catch {
+            return []; // not saved yet, or only in part
+          }
+        }
+      }
+      try {
+        return await new Promise<{ hash: string; groupName?: string }[]>((resolve, reject) => {
+          const open = indexedDB.open('AppFileSystem');
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const transaction = db.transaction('files');
+            const read = transaction.objectStore('files').get(path);
+            read.onsuccess = () => resolve(JSON.parse(read.result?.content || '[]'));
+            read.onerror = () => reject(read.error);
+            transaction.oncomplete = () => db.close();
+          };
+        });
+      } catch {
+        return [];
+      }
+    }, `${APP_DATA_SUBDIR}/Books/library.json`);
   }
 
   async openFirstBook(): Promise<void> {

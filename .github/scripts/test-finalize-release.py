@@ -21,6 +21,8 @@ PACKAGES = [
     'Gratis.Readest_1.2.3_amd64.AppImage', 'Gratis.Readest_1.2.3_aarch64.AppImage',
     'Gratis.Readest_1.2.3_amd64.deb', 'Gratis.Readest_1.2.3_arm64.deb',
     'Gratis.Readest-1.2.3-1.x86_64.rpm', 'Gratis.Readest-1.2.3-1.aarch64.rpm',
+    'Readest_1.2.3_beta-kindle.zip', 'Readest_1.2.3_beta-kobo.zip',
+    'Readest_1.2.3_beta-remarkable-paper-pro.tar.gz',
 ]
 EXTRAS = [
     'gratis-readest-1.2.3-11.2-x86_64.pkg.tar.zst', 'Readest-1.2.3-1.koplugin.zip',
@@ -116,8 +118,13 @@ class FinalizeTests(unittest.TestCase):
         self.assertEqual(manifest['version'], '1.2.3')
         self.assertEqual(manifest['notes'], self.draft['body'])
         platforms = manifest['platforms']
-        self.assertEqual(len(platforms), 18)
+        self.assertEqual(len(platforms), 21)
         self.assertEqual(platforms['android-universal'], platforms['android-armv7'])
+        for device, filename in (
+                ('kindle', 'Readest_1.2.3_beta-kindle.zip'),
+                ('kobo', 'Readest_1.2.3_beta-kobo.zip'),
+                ('remarkable-paper-pro', 'Readest_1.2.3_beta-remarkable-paper-pro.tar.gz')):
+            self.assertTrue(platforms[device]['url'].endswith('/' + filename), device)
         for arch in ('x86_64', 'aarch64'):
             self.assertEqual(platforms['windows-' + arch], platforms['windows-' + arch + '-nsis'])
             self.assertEqual(platforms['linux-' + arch]['signature'],

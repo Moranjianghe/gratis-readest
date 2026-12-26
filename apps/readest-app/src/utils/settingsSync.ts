@@ -93,6 +93,7 @@ const WINDOW_LOCAL_FIELDS = [
   'screenBrightness',
   'alwaysOnTop',
   'lastSyncedAtBooks',
+  'booksPullUnfinished',
   'lastSyncedAtConfigs',
   'lastSyncedAtNotes',
   'lastSyncedAtReplicas',
@@ -119,6 +120,7 @@ export const mergeSyncedGlobalSettings = (
   merged.hardcover = keepLocal(fromDisk.hardcover, local.hardcover, ['lastSyncedAt']);
   merged.pagebound = keepLocal(fromDisk.pagebound, local.pagebound, ['lastSyncedAt']);
   merged.neodb = keepLocal(fromDisk.neodb, local.neodb, ['lastSyncedAt']);
+  merged.anilist = keepLocal(fromDisk.anilist, local.anilist, ['lastSyncedAt']);
   merged.notion = keepLocal(fromDisk.notion, local.notion, ['lastSyncedAt']);
   // The provider selection changes only with a provider switch (below).
   const providerFields = ['enabled', 'providerSelectedAt', 'lastSyncedAt'] as const;

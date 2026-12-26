@@ -64,7 +64,7 @@ def build_manifest(repo, release, version, key_id, read_asset):
             content = read_asset(assets[filename + '.sig'])
             signatures[filename] = signature_for(filename, content, key_id)
         # Tauri uses the asset API for desktop installers. The Android, portable
-        # and explicit AppImage clients use the public URL after publication.
+        # explicit AppImage and Lite clients use the public URL after publication.
         if direct:
             url = f"https://github.com/{repo}/releases/download/{release['tag_name']}/{filename}"
         else:
@@ -86,6 +86,14 @@ def build_manifest(repo, release, version, key_id, read_asset):
         add(f'android-{arch}', f'Readest_{version}_{arch}.apk', direct=True)
     # Older clients request universal. Preserve their existing 32-bit fallback.
     platforms['android-universal'] = platforms['android-armv7']
+    # Readest Lite packages for e-readers: Readest_<version>_beta-<device>.*
+    # is platforms.<device> in the manifest, as in upstream's latest.json.
+    for device, filename in (
+            ('kindle', f'Readest_{version}_beta-kindle.zip'),
+            ('kobo', f'Readest_{version}_beta-kobo.zip'),
+            ('remarkable-paper-pro',
+             f'Readest_{version}_beta-remarkable-paper-pro.tar.gz')):
+        add(device, filename, direct=True)
 
     date = release['created_at']
     require(datetime.fromisoformat(date.replace('Z', '+00:00')).tzinfo, 'Missing release timezone')

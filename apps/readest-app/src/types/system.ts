@@ -98,6 +98,11 @@ export interface SaveLibraryBooksOptions {
    */
   replace?: boolean;
   /**
+   * Save the given rows as they are, also over newer changes on disk. For a
+   * restored backup, whose files have replaced those on disk already.
+   */
+  overwrite?: boolean;
+  /**
    * Reject when Android storage permission is denied instead of only logging.
    * Use when subsequent state changes depend on this write having completed.
    */
@@ -141,12 +146,18 @@ export interface AppService {
   canCustomizeRootDir: boolean;
   canReadExternalDir: boolean;
   supportsCoverThumbnailOptimization: boolean;
+  /** A cover shows as its thumbnail only, never at full size (Readest Lite). */
+  coverThumbnailsOnly: boolean;
   supportsCanvasContext2DFilter: boolean;
   supportsViewTransitionsAPI: boolean;
   supportsViewTransitionGroup: boolean;
   distChannel: DistChannel;
   storefrontRegionCode: string | null;
   isOnlineCatalogsAccessible: boolean;
+  /** False when the runtime has no browser to open a link or a provider's sign-in page in. */
+  isBrowserSupported: boolean;
+  /** False on a device without a keyboard, its own or the system's: Readest shows one. */
+  hasKeyboard: boolean;
 
   /**
    * The configured library root when it turned out to be unreachable this
@@ -163,7 +174,13 @@ export interface AppService {
   openFile(path: string, base: BaseDir): Promise<File>;
   copyFile(srcPath: string, srcBase: BaseDir, dstPath: string, dstBase: BaseDir): Promise<void>;
   readFile(path: string, base: BaseDir, mode: 'text' | 'binary'): Promise<string | ArrayBuffer>;
-  writeFile(path: string, base: BaseDir, content: string | ArrayBuffer | File): Promise<void>;
+  /** `options` as in FileSystem. */
+  writeFile(
+    path: string,
+    base: BaseDir,
+    content: string | ArrayBuffer | File,
+    options?: { atomic?: boolean },
+  ): Promise<void>;
   createDir(path: string, base: BaseDir, recursive?: boolean): Promise<void>;
   deleteFile(path: string, base: BaseDir): Promise<void>;
   deleteDir(path: string, base: BaseDir, recursive?: boolean): Promise<void>;
@@ -268,6 +285,9 @@ export interface AppService {
   saveBookConfig(book: Book, config: BookConfig, settings?: SystemSettings): Promise<void>;
   loadBookNav(book: Book): Promise<BookNav | null>;
   saveBookNav(book: Book, nav: BookNav): Promise<void>;
+  getBookFileStamp(book: Book, opened?: File): Promise<string | null>;
+  loadBookCache(book: Book, name: string, fileStamp: string): Promise<string | null>;
+  saveBookCache(book: Book, name: string, data: string, fileStamp: string): Promise<void>;
   loadBookContent(book: Book): Promise<BookContent>;
   resolveNativeBookFilePath(book: Book): Promise<string | null>;
   loadFeeds(): Promise<RssFeed[]>;

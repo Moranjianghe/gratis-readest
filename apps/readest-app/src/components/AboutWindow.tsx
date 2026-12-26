@@ -13,6 +13,7 @@ import { writeTextToClipboard } from '@/utils/clipboard';
 import { eventDispatcher } from '@/utils/event';
 import SupportLinks from './SupportLinks';
 import LegalLinks from './LegalLinks';
+import StoreRatingLink from './StoreRatingLink';
 import Dialog from './Dialog';
 import Link from './Link';
 import { APP_NAME, APP_PROJECT_URL } from '@/config/appConfig';
@@ -194,6 +195,7 @@ export const AboutWindow = () => {
                 <p className='text-error mt-2 text-xs'>{_('Error checking for updates')}</p>
               )}
             </div>
+            <StoreRatingLink />
           </div>
 
           <hr aria-hidden='true' className='border-base-300 my-12 w-full sm:my-4' />

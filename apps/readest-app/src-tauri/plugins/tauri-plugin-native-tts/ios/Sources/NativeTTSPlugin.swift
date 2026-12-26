@@ -53,6 +53,9 @@ class UpdateMediaSessionStateArgs: Decodable {
   let playing: Bool?
   let position: Double?  // milliseconds
   let duration: Double?  // milliseconds
+  let playbackRate: Double?
+  let skipBackwardSec: Double?
+  let skipForwardSec: Double?
 }
 
 class SetMediaSessionActiveArgs: Decodable {
@@ -72,14 +75,15 @@ struct PlayoutEnqueueArgs: Decodable {
 
 struct PlayoutControlArgs: Decodable {
   // 'start-session' | 'end-session' | 'abort' | 'pause' | 'resume' | 'set-rate'
-  // | 'load' | 'set-next' | 'seek' | 'set-stream-auth' | 'clear-stream-auth'
-  // | 'set-self-signed-streams'
+  // | 'load' | 'queue' | 'set-next' | 'seek' | 'set-stream-auth'
+  // | 'clear-stream-auth' | 'set-self-signed-streams'
   //
   // 'load' plays a long continuous file (Media Overlay narration) from `path`,
   // optionally seeking to `positionMs`. Unlike enqueue, it does not trim Edge
   // silence and does not delete the file — JS owns the staged temp path.
-  // 'set-next' sets `paths` to play in turn once `path`, the file playing,
-  // ends (audiobook tracks), replacing those set before.
+  // 'queue' adds a file, given as for 'load', to play once the last one ends.
+  // 'set-next' sets `paths` to play in turn once the file playing, given as
+  // for 'load', ends (audiobook tracks), replacing those set or queued before.
   // 'seek' moves the playhead of the current item to `positionMs`.
   let action: String
   let rate: Double?
@@ -259,6 +263,13 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
   // Reads refused while a sign-in is in flight, retried once it lands.
   private var awaitingLogin: [AVAssetResourceLoadingRequest]?
   private var closed = false
+  private var received: Int64 = 0
+  private var dropped = false
+
+  // The bytes received so far, and whether the last read failed.
+  var progress: (received: Int64, dropped: Bool) {
+    queue.sync { (received, dropped) }
+  }
 
   init(upstream: URL) {
     self.upstream = upstream
@@ -284,6 +295,7 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
     shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
   ) -> Bool {
     guard !closed, RemoteStreamLoader.grant(for: upstream.absoluteString) != nil else {
+      dropped = true
       return false
     }
     start(loadingRequest, retried: false)
@@ -292,7 +304,7 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
 
   private func start(_ loadingRequest: AVAssetResourceLoadingRequest, retried: Bool) {
     guard let grant = RemoteStreamLoader.grant(for: upstream.absoluteString) else {
-      loadingRequest.finishLoading(with: URLError(.userAuthenticationRequired))
+      fail(loadingRequest, URLError(.userAuthenticationRequired))
       return
     }
     var request = URLRequest(url: upstream)
@@ -312,6 +324,11 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
     task.resume()
   }
 
+  private func fail(_ request: AVAssetResourceLoadingRequest, _ error: Error) {
+    dropped = true
+    request.finishLoading(with: error)
+  }
+
   // Signs in again and retries `request` with the new bearer. Reads refused
   // meanwhile wait for the same sign-in.
   private func signInAgain(then request: AVAssetResourceLoadingRequest) {
@@ -322,7 +339,7 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
     guard !closed, let grant = RemoteStreamLoader.grant(for: upstream.absoluteString),
       let login = grant.login
     else {
-      request.finishLoading(with: URLError(.userAuthenticationRequired))
+      fail(request, URLError(.userAuthenticationRequired))
       return
     }
     awaitingLogin = [request]
@@ -345,7 +362,7 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
         !self.closed
       else {
         for request in waiting {
-          request.finishLoading(with: URLError(.userAuthenticationRequired))
+          self.fail(request, URLError(.userAuthenticationRequired))
         }
         return
       }
@@ -388,7 +405,7 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
       let total = range?.split(separator: "/").last.flatMap({ Int64($0) })
     else {
       loads[dataTask.taskIdentifier] = nil
-      load.request.finishLoading(with: URLError(.badServerResponse))
+      fail(load.request, URLError(.badServerResponse))
       completionHandler(.cancel)
       return
     }
@@ -402,13 +419,16 @@ final class RemoteStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
   }
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-    loads[dataTask.taskIdentifier]?.request.dataRequest?.respond(with: data)
+    guard let load = loads[dataTask.taskIdentifier] else { return }
+    received += Int64(data.count)
+    dropped = false
+    load.request.dataRequest?.respond(with: data)
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     guard let request = loads.removeValue(forKey: task.taskIdentifier)?.request else { return }
     if let error = error {
-      request.finishLoading(with: error)
+      fail(request, error)
     } else {
       request.finishLoading()
     }
@@ -458,6 +478,10 @@ struct PlayoutPositionResponse: Encodable {
   let endedIndex: Int?
   // The item that failed, once nothing is current.
   let failedIndex: Int?
+  // It failed because it can't be decoded.
+  let undecodable: Bool?
+  // The bytes that have come in for the item, while it waits for data.
+  let receivedBytes: Int64?
 }
 
 // MARK: - Command responses (camelCase, re-decoded by the Rust models)
@@ -522,6 +546,14 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // tokens and remove only our own on teardown.
   private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
   private var mediaSessionActive = false
+  // Rate at which ElapsedPlaybackTime advances while playing (1.0 for
+  // rate-scaled TTS timelines, actual speed for unscaled audiobooks).
+  private var mediaPlaybackRate: Double = 1.0
+  // The seconds the skip buttons show: an audiobook's real skips, or
+  // defaultSkipSec where a skip is a sentence (Read Aloud, CarPlay).
+  private static let defaultSkipSec: Double = 10
+  private var skipBackwardSec = NativeTTSPlugin.defaultSkipSec
+  private var skipForwardSec = NativeTTSPlugin.defaultSkipSec
 
   // Audio-session interruption + route-change observers (registered while the
   // media session is active). .spokenAudio is a two-way contract: navigation
@@ -530,23 +562,12 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // restarts the audio itself.
   private var audioSessionObservers: [NSObjectProtocol] = []
 
-  // Timestamp of our own audio-session operations (claim/bounce). The system
-  // reacts to these with interruption notifications / pause commands aimed at
-  // the app itself; pause-like events inside this shadow window are
-  // self-inflicted churn, not user intent (device iOS 18.7: TTS died after
-  // one sentence — a pause landed right after the claim/re-claim at speech
-  // start). Real interruptions and user taps land outside the window.
-  private var lastSessionOpTime = Date.distantPast
   // Rate limit for the category tug-of-war with WebKit.
   private var lastReclaimTime = Date.distantPast
   // .ended is only acted on when its .began was actually forwarded to JS —
   // an interruption can outlast any time window (a phone call), so the pair
   // is matched by this flag, not by time.
   private var interruptionForwarded = false
-
-  private func withinSessionOpWindow() -> Bool {
-    return Date().timeIntervalSince(lastSessionOpTime) < 2.0
-  }
 
 
   // Silent in-process keep-alive. TTS audio renders inside WebKit's media
@@ -558,9 +579,9 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // Android MediaPlaybackService uses with its silence.mp3 keep-alive. The
   // Playing/Paused DECLARATION happens separately via setSystemPlaybackState
   // (audio activity alone provably does not flip the MediaRemote client).
+  // Never an AVPlayer: over AirPlay iOS streams only one of an app's AVPlayers,
+  // and the speaker got this silence instead of the voice (#9574).
   private var keepAlivePlayer: AVAudioPlayer?
-  private var keepAliveQueuePlayer: AVQueuePlayer?
-  private var keepAliveLooper: AnyObject?
 
   // Publishes to the MPNowPlayingSession's centers once the session is bound
   // to the real playout AVPlayer (see bindNowPlayingSession), falling back to
@@ -577,7 +598,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // Explicitly declare Playing/Paused to MediaRemote. The playbackState
   // property is macOS-only in the SDK headers, but the accessor exists in the
   // iOS runtime — and it is the ONLY lever that flips the client's playback
-  // state here: audio activity (a playing in-process AVQueuePlayer), rate-1
+  // state here: audio activity (a playing in-process silent player), rate-1
   // nowPlayingInfo, an active MPNowPlayingSession, and remote-control
   // registration all provably leave the client Paused, and a Paused client
   // never gets a lock-screen card. Guarded by responds(to:) so a runtime that
@@ -783,6 +804,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
           // Read Aloud started in the reader takes over from CarPlay's.
           self.stopColdReadAloud(keepMediaSession: true)
           self.activateRemoteCommands()
+          self.activeCommandCenter().changePlaybackPositionCommand.isEnabled = true
         } else if self.coldReadAloud == nil {
           // A reader waking up ends its own old session, not CarPlay's.
           self.deactivateRemoteCommands()
@@ -801,14 +823,25 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       let playing = args.playing ?? false
       let position = args.position
       let duration = args.duration
+      let playbackRate = args.playbackRate
+      let skipBackwardSec = args.skipBackwardSec
+      let skipForwardSec = args.skipForwardSec
       DispatchQueue.main.async {
         guard self.coldReadAloud == nil else { return }
         self.webViewPlaying = playing
+        if let rate = playbackRate, rate > 0 {
+          self.mediaPlaybackRate = rate
+        }
+        if let back = skipBackwardSec, let forward = skipForwardSec {
+          self.skipBackwardSec = back
+          self.skipForwardSec = forward
+          self.applySkipIntervals(on: self.activeCommandCenter())
+        }
         // DIAGNOSTIC (remove before release): per-push session snapshot, to
         // see when WebKit steals the category back and what state we run in.
         let snap = AVAudioSession.sharedInstance()
         keepAliveLog.log(
-          "state push: playing=\(playing) cat=\(snap.category.rawValue) opts=\(snap.categoryOptions.rawValue) rate=\(self.keepAliveQueuePlayer?.rate ?? -1)"
+          "state push: playing=\(playing) cat=\(snap.category.rawValue) opts=\(snap.categoryOptions.rawValue) silent=\(self.keepAlivePlayer?.isPlaying ?? false)"
         )
         self.publishPlaybackState(playing: playing, position: position, duration: duration)
       }
@@ -825,7 +858,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     setKeepAlivePlaying(playing)
     let center = activeInfoCenter()
     var info = center.nowPlayingInfo ?? [String: Any]()
-    info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
+    info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? mediaPlaybackRate : 0.0
     // Declare pausable audio content: live streams are the documented case
     // where the lock-screen card OMITS the play/pause button entirely, so
     // both keys are set explicitly rather than left to defaults.
@@ -975,7 +1008,6 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     keepAliveLog.log(
       "audio session after claim: category=\(session.category.rawValue) options=\(session.categoryOptions.rawValue)"
     )
-    lastSessionOpTime = Date()
     // Tell native-bridge's VolumeKeyHandler we own the shared session, so its
     // interception rides it as-is instead of flipping it to .mixWithOthers
     // (which would vacate the Now Playing slot).
@@ -1031,6 +1063,10 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     audioSessionObservers.removeAll()
   }
 
+  private var isPlaybackActive: Bool {
+    coldReadAloud?.isPlaying ?? (webViewPlaying || playoutStarted || synthesizer.isSpeaking)
+  }
+
   private func handleAudioSessionInterruption(_ note: Notification) {
     guard let info = note.userInfo,
       let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -1038,13 +1074,10 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     else { return }
     switch type {
     case .began:
-      if withinSessionOpWindow() {
-        keepAliveLog.log("interruption began IGNORED (self-inflicted session op)")
-        return
-      }
-      // A paused CarPlay player has nothing to resume when it ends.
-      interruptionForwarded = coldReadAloud?.isPlaying ?? true
-      keepAliveLog.log("interruption began")
+      // A paused player has nothing to resume when the interruption ends.
+      let wasPlaying = isPlaybackActive
+      interruptionForwarded = wasPlaying
+      keepAliveLog.log("interruption began playing=\(wasPlaying)")
       triggerMediaSession("media-session-pause")
     case .ended:
       let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
@@ -1056,10 +1089,10 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       // never paused it: the webview never ran the forwarded pause because
       // its content process is suspended while the native player alone
       // carries the audio (an audiobook in CarPlay with the phone locked,
-      // #6444), or the .began fell inside the self-op window. The play event
-      // below would sit in the same queue, so the player has to be restarted
-      // here. Index -1 means the item already ended (inter-sentence gap);
-      // restarting it would replay its end and advance twice.
+      // #6444). The play event below would sit in the same queue, so the
+      // player has to be restarted here. Index -1 means the item already ended
+      // (inter-sentence gap); restarting it would replay its end and advance
+      // twice.
       let resumeNatively =
         playoutStarted && playoutCurrentIndex != -1 && playoutPlayer?.currentItem != nil
         && playoutPlayer?.rate == 0
@@ -1074,6 +1107,8 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
         setKeepAlivePlaying(true)
       }
       if wasForwarded {
+        // Until the page reports it: another interruption may begin first.
+        if coldReadAloud == nil { webViewPlaying = true }
         triggerMediaSession("media-session-play")
       }
     @unknown default:
@@ -1087,9 +1122,31 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
       reason == .oldDeviceUnavailable
     else { return }
-    // Headphones unplugged / Bluetooth dropped: pause, never auto-resume —
-    // otherwise spoken audio blasts from the speaker.
+    // Headphones unplugged / Bluetooth dropped: pause natively right away
+    // because the WebView may be suspended while the screen is locked, and
+    // never auto-resume - otherwise spoken audio leaks through the speaker.
     keepAliveLog.log("route lost (oldDeviceUnavailable)")
+    interruptionForwarded = false
+    if coldReadAloud == nil {
+      let wasPlayoutActive =
+        playoutPlaying || playoutStarted || (playoutPlayer?.rate ?? 0) != 0
+      let wasPlaying = wasPlayoutActive || synthesizer.isSpeaking || webViewPlaying
+      playoutPlaying = false
+      playoutStarted = false
+      playoutPlayer?.pause()
+      if wasPlayoutActive, playoutCurrentIndex >= 0 {
+        let seconds = playoutPlayer.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
+        let positionMs = seconds.isFinite ? max(0, seconds * 1000.0) : 0
+        emitPlayoutEvent("paused", index: playoutCurrentIndex, positionMs: positionMs)
+      }
+      if synthesizer.isSpeaking {
+        synthesizer.stopSpeaking(at: .immediate)
+      }
+      if wasPlaying {
+        webViewPlaying = false
+        publishPlaybackState(playing: false, position: nil, duration: nil)
+      }
+    }
     triggerMediaSession("media-session-pause")
   }
 
@@ -1118,12 +1175,6 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     center.pauseCommand.isEnabled = true
     addRemoteTarget(center.pauseCommand) { [weak self] _ in
       guard let self = self else { return .success }
-      // The system fires pause commands at the now-playing client when its
-      // audio session churns — including churn WE cause (claim/bounce).
-      if self.withinSessionOpWindow() {
-        keepAliveLog.log("pauseCommand IGNORED (session-op window)")
-        return .success
-      }
       keepAliveLog.log("pauseCommand")
       // The driver's Pause cancels an interruption's pending resume.
       if self.coldReadAloud != nil { self.interruptionForwarded = false }
@@ -1136,10 +1187,6 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     center.togglePlayPauseCommand.isEnabled = true
     addRemoteTarget(center.togglePlayPauseCommand) { [weak self] _ in
       guard let self = self else { return .success }
-      if self.withinSessionOpWindow() {
-        keepAliveLog.log("toggleCommand IGNORED (session-op window)")
-        return .success
-      }
       keepAliveLog.log("toggleCommand")
       if self.coldReadAloud?.isPlaying == true { self.interruptionForwarded = false }
       self.triggerMediaSession("media-session-toggle")
@@ -1155,22 +1202,36 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       self?.triggerMediaSession("media-session-previous")
       return .success
     }
+    center.changePlaybackPositionCommand.isEnabled = coldReadAloud == nil
+    addRemoteTarget(center.changePlaybackPositionCommand) { [weak self] event in
+      guard let self = self,
+        let posEvent = event as? MPChangePlaybackPositionCommandEvent
+      else { return .commandFailed }
+      keepAliveLog.log("changePlaybackPositionCommand position=\(posEvent.positionTime)")
+      self.triggerMediaSession(
+        "media-session-seek", data: ["position": posEvent.positionTime * 1000.0])
+      return .success
+    }
     // Skip-interval commands are what the lock-screen card actually renders as
     // side-button ICONS (track prev/next alone left the button row blank while
     // still hit-testable); they are also the audiobook-style UX (Apple Books
     // shows the same). Routed to the sentence-level seek handlers in JS.
     center.skipBackwardCommand.isEnabled = true
-    center.skipBackwardCommand.preferredIntervals = [10]
     addRemoteTarget(center.skipBackwardCommand) { [weak self] _ in
       self?.triggerMediaSession("media-session-seek-backward")
       return .success
     }
     center.skipForwardCommand.isEnabled = true
-    center.skipForwardCommand.preferredIntervals = [10]
     addRemoteTarget(center.skipForwardCommand) { [weak self] _ in
       self?.triggerMediaSession("media-session-seek-forward")
       return .success
     }
+    applySkipIntervals(on: center)
+  }
+
+  private func applySkipIntervals(on center: MPRemoteCommandCenter) {
+    center.skipBackwardCommand.preferredIntervals = [NSNumber(value: skipBackwardSec)]
+    center.skipForwardCommand.preferredIntervals = [NSNumber(value: skipForwardSec)]
   }
 
   // Single surface (see activeInfoCenter): commands live on the shared center,
@@ -1232,13 +1293,17 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       name: Notification.Name("ReadestTTSAudioSessionReleased"), object: nil)
     UIApplication.shared.endReceivingRemoteControlEvents()
     nowPlayingSession = nil
+    mediaPlaybackRate = 1.0
+    skipBackwardSec = NativeTTSPlugin.defaultSkipSec
+    skipForwardSec = NativeTTSPlugin.defaultSkipSec
+    interruptionForwarded = false
     mediaSessionActive = false
   }
 
   // MARK: - Silent keep-alive (see keepAlivePlayer)
 
   // One second of 16-bit mono audio as an in-memory WAV — no bundled asset
-  // needed, and the players loop it forever. amplitude 0 = silence.
+  // needed, and the player loops it forever. amplitude 0 = silence.
   // DIAGNOSTIC: a non-zero amplitude renders an audible 440 Hz tone, used to
   // test whether the device's now-playing inference requires AUDIBLE session
   // output (Apple discounts silent output as an anti-fake-now-playing
@@ -1287,56 +1352,24 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // audible, still no lock card; the gate was the mixable audio session).
   private let keepAliveAmplitude: Double = 0
 
-  // The silent WAV as a temp file: AVPlayer (unlike AVAudioPlayer) needs a URL.
-  private func silentWavURL() -> URL? {
-    let name = keepAliveAmplitude > 0 ? "tts-keepalive-tone.wav" : "tts-keepalive.wav"
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-    if !FileManager.default.fileExists(atPath: url.path) {
-      do {
-        try makeSilentWavData(amplitude: keepAliveAmplitude).write(to: url)
-      } catch {
-        keepAliveLog.error("wav write failed: \(error.localizedDescription)")
-        return nil
-      }
-    }
-    return url
-  }
-
   private func startKeepAlive() {
-    if #available(iOS 16.0, *) {
-      if keepAliveQueuePlayer == nil, let url = silentWavURL() {
-        let player = AVQueuePlayer()
-        // Never route the silence to AirPlay-style external UIs.
-        player.allowsExternalPlayback = false
-        keepAliveLooper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
-        keepAliveQueuePlayer = player
+    if keepAlivePlayer == nil {
+      do {
+        keepAlivePlayer = try AVAudioPlayer(
+          data: makeSilentWavData(amplitude: keepAliveAmplitude),
+          fileTypeHint: AVFileType.wav.rawValue)
+        keepAlivePlayer?.numberOfLoops = -1
+        keepAlivePlayer?.prepareToPlay()
+      } catch {
+        keepAliveLog.error("init failed: \(error.localizedDescription)")
+        return
       }
-      keepAliveQueuePlayer?.play()
-      keepAliveLog.log("start: rate=\(self.keepAliveQueuePlayer?.rate ?? -1)")
-    } else {
-      if keepAlivePlayer == nil {
-        do {
-          keepAlivePlayer = try AVAudioPlayer(
-            data: makeSilentWavData(amplitude: keepAliveAmplitude),
-            fileTypeHint: AVFileType.wav.rawValue)
-          keepAlivePlayer?.numberOfLoops = -1
-          keepAlivePlayer?.prepareToPlay()
-        } catch {
-          keepAliveLog.error("init failed: \(error.localizedDescription)")
-          return
-        }
-      }
-      keepAlivePlayer?.play()
     }
+    keepAlivePlayer?.play()
+    keepAliveLog.log("start: playing=\(self.keepAlivePlayer?.isPlaying ?? false)")
   }
 
   private func stopKeepAlive() {
-    if #available(iOS 16.0, *) {
-      keepAliveQueuePlayer?.pause()
-      (keepAliveLooper as? AVPlayerLooper)?.disableLooping()
-      keepAliveQueuePlayer = nil
-      keepAliveLooper = nil
-    }
     keepAlivePlayer?.stop()
     keepAlivePlayer = nil
     keepAliveLog.log("stopped")
@@ -1347,38 +1380,29 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     if playing {
       reclaimed = reassertAudioSessionIfNeeded()
     }
-    if let player = keepAliveQueuePlayer {
-      if playing {
-        if player.rate == 0 {
-          player.play()
-          keepAliveLog.log("resume (session path)")
-        } else if reclaimed {
-          // The now-playing election runs on session-audio TRANSITIONS: after
-          // winning the category back from WebKit, a continuously-running
-          // keep-alive never re-triggers it and the card stays gone. Bounce
-          // the player to produce a fresh starts-playing edge.
-          player.pause()
-          player.play()
-          lastSessionOpTime = Date()
-          keepAliveLog.log("bounced after reclaim")
-        }
-      } else if player.rate != 0 {
-        // playing == false: pause in lockstep. With MPNowPlayingSession bound
-        // to the playout player the paused state is reported EXPLICITLY, so
-        // the inferred-from-audio fallback no longer needs silence to keep
-        // the slot — and a still-running silent player contradicts the
-        // session-observed paused player, which mediaremoted resolves by
-        // vacating the client from the Now Playing slot.
-        player.pause()
-        keepAliveLog.log("paused (session path)")
-      }
-      return
-    }
     guard let player = keepAlivePlayer else { return }
     if playing {
-      if !player.isPlaying { player.play() }
+      if !player.isPlaying {
+        player.play()
+        keepAliveLog.log("resume (session path)")
+      } else if reclaimed {
+        // The now-playing election runs on session-audio TRANSITIONS: after
+        // winning the category back from WebKit, a continuously-running
+        // keep-alive never re-triggers it and the card stays gone. Bounce
+        // the player to produce a fresh starts-playing edge.
+        player.pause()
+        player.play()
+        keepAliveLog.log("bounced after reclaim")
+      }
     } else if player.isPlaying {
+      // playing == false: pause in lockstep. With MPNowPlayingSession bound
+      // to the playout player the paused state is reported EXPLICITLY, so
+      // the inferred-from-audio fallback no longer needs silence to keep
+      // the slot — and a still-running silent player contradicts the
+      // session-observed paused player, which mediaremoted resolves by
+      // vacating the client from the Now Playing slot.
       player.pause()
+      keepAliveLog.log("paused (session path)")
     }
   }
 
@@ -1390,9 +1414,9 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     remoteCommandTargets.append((command, token))
   }
 
-  private func triggerMediaSession(_ event: String) {
+  private func triggerMediaSession(_ event: String, data: JSObject = JSObject()) {
     guard let cold = coldReadAloud else {
-      trigger(event, data: JSObject())
+      trigger(event, data: data)
       return
     }
     switch event {
@@ -1515,6 +1539,14 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // The player is deliberately dumb: enqueue/play/pause/rate/position. All
   // orchestration (word boundaries, highlighting, timeline) stays in JS.
 
+  // A continuous file, or with `window` a byte window of one. `key` names what
+  // is loaded: one book file holds many audio entries.
+  private struct PlayoutFile {
+    let path: String
+    let key: String
+    let window: FileWindowLoader?
+  }
+
   private struct PlayoutItem {
     let index: Int
     let url: URL
@@ -1572,13 +1604,14 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   private var playoutItemFailedObserver: NSObjectProtocol?
   private var playoutItemStatusObserver: NSKeyValueObservation?
   // Files to play in turn after the continuous one, without JS: the WebView
-  // is suspended under the screen lock while this player plays (#8686).
+  // is suspended under the screen lock while this player plays (#8686, #9414).
   // Item indices count files since the last load, which is 0.
-  private var playoutNextPaths: [String] = []
+  private var playoutNextFiles: [PlayoutFile] = []
   // The item the playlist ended on.
   private var playoutEndedIndex = -1
   // The item that failed: JS may wake to it some tracks on.
   private var playoutFailedIndex = -1
+  private var playoutUndecodable = false
 
   @objc public func playout_control(_ invoke: Invoke) {
     do {
@@ -1632,28 +1665,40 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
             invoke.reject("playout load requires path")
             return
           }
-          let startMs = args.positionMs ?? 0
-          var window: FileWindowLoader?
-          if let start = args.start, let end = args.end {
-            window = FileWindowLoader(
-              path: path, start: start, end: end, mimeType: args.contentType ?? "")
-            guard window != nil else {
-              invoke.reject("playout load: cannot open the file window")
-              return
-            }
+          guard let file = self.playoutFile(path: path, args: args) else {
+            invoke.reject("playout load: cannot open the file window")
+            return
           }
-          let key = args.start.map { "\(path)#\($0)-\(args.end ?? 0)" } ?? path
-          guard self.loadContinuousFile(path: path, key: key, window: window, startMs: startMs)
-          else {
+          guard self.loadContinuousFile(file, startMs: args.positionMs ?? 0) else {
             invoke.reject("playout load: invalid URL")
             return
           }
           invoke.resolve(PlayoutControlResponse(session: self.playoutSession))
+        case "queue":
+          guard let path = args.path, !path.isEmpty else {
+            invoke.reject("playout queue requires path")
+            return
+          }
+          guard self.playoutLoadedPath != nil else {
+            invoke.reject("playout queue: nothing loaded to queue after")
+            return
+          }
+          guard let file = self.playoutFile(path: path, args: args) else {
+            invoke.reject("playout queue: cannot open the file window")
+            return
+          }
+          self.queueContinuousFile(file)
+          invoke.resolve(PlayoutControlResponse(session: self.playoutSession))
         case "set-next":
           // Only after the file JS knows of: the player may have moved on.
-          let current = self.playoutCurrentIndex >= 0 && self.playoutLoadedPath == args.path
+          let current =
+            self.playoutCurrentIndex >= 0
+            && self.playoutLoadedPath
+              == args.path.map { self.playoutKey($0, args.start, args.end) }
           if current {
-            self.playoutNextPaths = args.paths ?? []
+            self.playoutNextFiles = (args.paths ?? []).map {
+              PlayoutFile(path: $0, key: $0, window: nil)
+            }
           }
           invoke.resolve(PlayoutControlResponse(session: nil, armed: current))
         case "seek":
@@ -1758,9 +1803,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // AVPlayer reads that byte window of the local file instead. Returns false
   // if `path` is a malformed remote URL; callers must invoke.reject in that
   // case.
-  private func loadContinuousFile(
-    path: String, key: String, window: FileWindowLoader?, startMs: Double
-  ) -> Bool {
+  private func loadContinuousFile(_ file: PlayoutFile, startMs: Double) -> Bool {
     // A prior Edge queue would fight continuous playback; clear it without
     // tearing down the session id the JS side is bound to.
     playoutGapTimer?.invalidate()
@@ -1771,21 +1814,23 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     }
     playoutQueue.removeAll()
     playoutSessionEnded = false
-    playoutNextPaths.removeAll()
+    playoutNextFiles.removeAll()
     playoutEndedIndex = -1
     playoutFailedIndex = -1
+    playoutUndecodable = false
 
     // Same path already loaded: seek in place so paragraph handovers and
     // discontinuity seeks don't rebuild the item (audible glitch). Playback
     // stays under JS control (play/pause) — do not auto-resume here.
     let alreadyLoaded =
-      playoutLoadedPath == key && playoutPlayer?.currentItem != nil && playoutCurrentIndex == 0
-    playoutLoadedPath = key
+      playoutLoadedPath == file.key && playoutPlayer?.currentItem != nil
+      && playoutCurrentIndex == 0
+    playoutLoadedPath = file.key
     if alreadyLoaded {
       seekPlayout(toMs: startMs)
       return true
     }
-    guard replaceContinuousItem(path: path, window: window) else { return false }
+    guard replaceContinuousItem(file) else { return false }
     playoutCurrentIndex = 0
     let startSec = max(0, startMs / 1000.0)
     if startSec > 0 {
@@ -1798,9 +1843,40 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     return true
   }
 
-  // Makes `path` the current item, with its end and failure observers.
-  // Returns false if `path` is a malformed remote URL.
-  private func replaceContinuousItem(path: String, window: FileWindowLoader?) -> Bool {
+  private func playoutKey(_ path: String, _ start: UInt64?, _ end: UInt64?) -> String {
+    guard let start = start, let end = end else { return path }
+    return "\(path)#\(start)-\(end)"
+  }
+
+  // Nil if the byte window `args` asks for can't be opened.
+  private func playoutFile(path: String, args: PlayoutControlArgs) -> PlayoutFile? {
+    let key = playoutKey(path, args.start, args.end)
+    guard let start = args.start, let end = args.end else {
+      return PlayoutFile(path: path, key: key, window: nil)
+    }
+    guard
+      let window = FileWindowLoader(
+        path: path, start: start, end: end, mimeType: args.contentType ?? "")
+    else { return nil }
+    return PlayoutFile(path: path, key: key, window: window)
+  }
+
+  // Append a file to play once the last one ends, as Android's 'queue' does:
+  // only the file it follows is kept, so the file playing becomes item 0.
+  private func queueContinuousFile(_ file: PlayoutFile) {
+    guard file.key != playoutLoadedPath,
+      !playoutNextFiles.contains(where: { $0.key == file.key })
+    else { return }
+    if playoutCurrentIndex > 0 { playoutCurrentIndex = 0 }
+    if playoutEndedIndex > 0 { playoutEndedIndex = 0 }
+    playoutNextFiles.append(file)
+  }
+
+  // Makes `file` the current item, with its end and failure observers.
+  // Returns false if its path is a malformed remote URL.
+  private func replaceContinuousItem(_ file: PlayoutFile) -> Bool {
+    let path = file.path
+    let window = file.window
     if playoutPlayer == nil {
       let player = AVPlayer()
       player.allowsExternalPlayback = false
@@ -1851,13 +1927,23 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     // sits on a dead item forever instead of surfacing a playback error.
     playoutItemFailedObserver = NotificationCenter.default.addObserver(
       forName: .AVPlayerItemFailedToPlayToEndTime, object: playerItem, queue: .main
-    ) { [weak self] _ in
-      self?.playoutContinuousFailed()
+    ) { [weak self, weak playerItem] note in
+      // Not for an item that a load has replaced since
+      guard let self = self, self.playoutPlayer?.currentItem === playerItem else { return }
+      self.playoutContinuousFailed(
+        note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
     }
     playoutItemStatusObserver = playerItem.observe(\.status, options: [.new]) {
       [weak self] item, _ in
-      guard item.status == .failed else { return }
-      DispatchQueue.main.async { self?.playoutContinuousFailed() }
+      let silent = item.status == .readyToPlay && UndecodableAudio.isIn(item)
+      guard silent || item.status == .failed else { return }
+      let error = silent ? AVError(.decoderNotFound) : item.error
+      DispatchQueue.main.async {
+        guard let self = self, self.playoutPlayer?.currentItem === item else { return }
+        self.playoutContinuousFailed(error)
+        // Or a resume still on its way would run through it in silence
+        if silent { self.playoutPlayer?.replaceCurrentItem(with: nil) }
+      }
     }
     playoutPlayer?.replaceCurrentItem(with: playerItem)
     return true
@@ -1871,14 +1957,20 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   }
 
   private func playoutContinuousEnded() {
+    // An MP3 "ends" where its data does when the connection drops. Playing on into
+    // the next file from there would lose the listener's place (#9437).
+    if playoutRemoteStream?.progress.dropped == true {
+      playoutContinuousFailed()
+      return
+    }
     let ended = playoutCurrentIndex
-    if !playoutNextPaths.isEmpty {
+    if !playoutNextFiles.isEmpty {
       // Play on into the next file here: JS may not run until the phone is
       // unlocked, and reads where the player got to then.
-      let path = playoutNextPaths.removeFirst()
-      playoutLoadedPath = path
+      let next = playoutNextFiles.removeFirst()
+      playoutLoadedPath = next.key
       playoutCurrentIndex = ended + 1
-      guard replaceContinuousItem(path: path, window: nil) else {
+      guard replaceContinuousItem(next) else {
         playoutContinuousFailed()
         return
       }
@@ -1894,8 +1986,10 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     emitPlayoutEvent("ended", index: 0)
   }
 
-  private func playoutContinuousFailed() {
+  private func playoutContinuousFailed(_ error: Error? = nil) {
     guard playoutLoadedPath != nil else { return }
+    // Told twice of one failure, keep what the first said
+    if playoutCurrentIndex >= 0 { playoutUndecodable = UndecodableAudio.isCause(of: error) }
     if playoutCurrentIndex >= 0 { playoutFailedIndex = playoutCurrentIndex }
     playoutCurrentIndex = -1
     playoutPlayer?.pause()
@@ -1929,9 +2023,27 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
           endedIndex: self.playoutCurrentIndex < 0 && self.playoutEndedIndex >= 0
             ? self.playoutEndedIndex : nil,
           failedIndex: self.playoutCurrentIndex < 0 && self.playoutFailedIndex >= 0
-            ? self.playoutFailedIndex : nil
+            ? self.playoutFailedIndex : nil,
+          undecodable: self.playoutCurrentIndex < 0 && self.playoutUndecodable ? true : nil,
+          receivedBytes: self.playoutReceivedBytes()
         ))
     }
+  }
+
+  // Nil unless playback waits for data. AVPlayer reports no error for a dropped
+  // connection and waits for good, so JS watches this for a stream that stops
+  // coming (#9437). Bytes, not loaded ranges: on the way to a resume position
+  // the player reads what comes before it, which shows in no range. An item
+  // still opening has no access log yet.
+  private func playoutReceivedBytes() -> Int64? {
+    guard playoutCurrentIndex >= 0, let player = playoutPlayer,
+      player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+      let item = player.currentItem, item.status == .readyToPlay
+    else { return nil }
+    if let stream = playoutRemoteStream { return stream.progress.received }
+    let counts = item.accessLog()?.events.map(\.numberOfBytesTransferred) ?? []
+    // A negative count is an unknown one.
+    return counts.isEmpty || counts.contains { $0 < 0 } ? nil : counts.reduce(0, +)
   }
 
   // End of the last sample above the speech threshold, plus a pad for a natural
@@ -2081,9 +2193,10 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       try? FileManager.default.removeItem(at: item.url)
     }
     playoutQueue.removeAll()
-    playoutNextPaths.removeAll()
+    playoutNextFiles.removeAll()
     playoutEndedIndex = -1
     playoutFailedIndex = -1
+    playoutUndecodable = false
     playoutCurrentIndex = -1
     playoutSessionEnded = false
     playoutPendingAdvance = false
@@ -2094,10 +2207,13 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     playoutRemoteStream = nil
   }
 
-  private func emitPlayoutEvent(_ type: String, index: Int? = nil) {
+  private func emitPlayoutEvent(_ type: String, index: Int? = nil, positionMs: Double? = nil) {
     var data: JSObject = ["type": type, "session": playoutSession]
     if let index = index {
       data["index"] = index
+    }
+    if let positionMs = positionMs {
+      data["positionMs"] = positionMs
     }
     trigger("playout_events", data: data)
   }

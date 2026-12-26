@@ -1,5 +1,11 @@
 import { TTSMark } from '@/services/tts/types';
-import { code6392to6391, inferLangFromScript, isSameLang, isValidLang } from './lang';
+import {
+  code6392to6391,
+  inferLangFromScript,
+  isSameLang,
+  isValidLang,
+  speechLangCode,
+} from './lang';
 
 const cleanTextContent = (text: string) =>
   text.replace(/\r\n/g, '  ').replace(/\r/g, ' ').replace(/\n/g, ' ').trimStart();
@@ -11,7 +17,7 @@ export const escapeXML = (text: string): string =>
   text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 const XML_ESCAPES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
-const unescapeXMLText = (text: string) =>
+export const unescapeXMLText = (text: string) =>
   text.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => XML_ESCAPES[name]!);
 
 export const genSSML = (lang: string, text: string, voice: string, rate: number) => {
@@ -130,6 +136,7 @@ export const parseSSMLMarks = (
 
   let activeMark: string | null = null;
   let currentLang = defaultLang;
+  let currentVoice: string | undefined;
   const langStack: string[] = [];
 
   // A tag cuts a sentence into fragments. The language comes from all of the
@@ -155,7 +162,13 @@ export const parseSSMLMarks = (
       if (text && activeMark && isValidMark(text, options?.keepPunctuationMarks)) {
         const offset = plainText.length;
         plainText += text;
-        marks.push({ offset, name: activeMark, text, language: currentLang });
+        marks.push({
+          offset,
+          name: activeMark,
+          text,
+          language: currentLang,
+          ...(currentVoice && { voice: currentVoice }),
+        });
         markScopes.push(key);
       } else {
         plainText += cleanTextContent(rawText);
@@ -170,6 +183,9 @@ export const parseSSMLMarks = (
         if (nameMatch) {
           activeMark = nameMatch[1]!;
         }
+      } else if (tagName === 'voice') {
+        const voice = isEnd ? undefined : attr?.match(/name="([^"]+)"/)?.[1];
+        currentVoice = voice && decodeURIComponent(voice);
       } else if (tagName === 'lang') {
         if (!isEnd) {
           langStack.push(currentLang);
@@ -240,13 +256,11 @@ export const filterSSMLWithLang = (
 ): string => {
   const mainLang = parseSSMLLang(ssml, primaryLang);
 
-  // Normalize target language
-  const normalizedTarget = code6392to6391(targetLang.toLowerCase()) || targetLang.toLowerCase();
+  const filterCode = (lang: string) => speechLangCode(code6392to6391(lang.toLowerCase()) || lang);
+  const target = filterCode(targetLang);
+  const matchesTarget = (lang: string) => filterCode(lang) === target;
 
-  const matchesTarget = (lang: string) =>
-    isSameLang(code6392to6391(lang.toLowerCase()) || lang.toLowerCase(), normalizedTarget);
-
-  if (isSameLang(normalizedTarget, mainLang)) {
+  if (speechLangCode(mainLang) === target) {
     return removeLanguageBlocks(ssml, matchesTarget);
   }
 

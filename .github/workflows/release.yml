@@ -310,7 +310,7 @@ jobs:
         if: matrix.config.os == 'windows-latest'
         run: git config --global core.longpaths true
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: ${{ matrix.config.os }}-${{ matrix.config.release }}-${{ matrix.config.arch }}-cargo
 
@@ -454,7 +454,7 @@ jobs:
         with:
           subject-path: apps/readest-app/Readest_${{ needs.get-release.outputs.release_version }}_${{ matrix.config.arch }}.apk
 
-      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+      - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         id: tauri
         if: matrix.config.release != 'android'
         env:
@@ -574,6 +574,55 @@ jobs:
         with:
           subject-path: Readest_*-portable.exe
 
+  # Readest Lite for e-readers (beta). The packages are uploaded to the draft
+  # release here so finalize-release can list them in latest.json.
+  build-lite:
+    needs: get-release
+    if: needs.get-release.outputs.release_ready == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-lite.yml
+    with:
+      version: ${{ needs.get-release.outputs.release_version }}
+    secrets: inherit
+
+  upload-lite:
+    needs: [get-release, build-lite]
+    # One device's build is published even if the other's failed; the
+    # finalize step then refuses to publish an incomplete set.
+    if: ${{ !cancelled() && needs.get-release.outputs.release_ready == 'true' }}
+    permissions:
+      contents: write
+      # For actions/attest-build-provenance, as in build-tauri.
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: readest-lite-*
+          path: lite-out
+          merge-multiple: true
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            lite-out/Readest_*
+            !lite-out/*.sig
+
+      - name: upload Lite packages to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.get-release.outputs.release_tag }}
+        run: bash .github/scripts/retry.sh gh release upload "$RELEASE_TAG" lite-out/Readest_* --clobber
+
   finalize-release:
     needs:
       - get-release
@@ -582,6 +631,8 @@ jobs:
       - build-crosspoint-plugin
       - build-browser-extension
       - build-tauri
+      - build-lite
+      - upload-lite
     if: needs.get-release.outputs.release_ready == 'true'
     permissions:
       contents: write

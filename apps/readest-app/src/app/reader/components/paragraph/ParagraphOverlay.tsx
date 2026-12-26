@@ -527,6 +527,8 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      // A touchpad pinch.
+      if (e.ctrlKey) return;
 
       const now = Date.now();
       if (now - lastScrollTime.current < 150) return;
@@ -702,6 +704,7 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
 
   const handleTouchStart = useCallback(
     (e: React.TouchEvent) => {
+      if (viewSettings?.disableSwipe) return;
       // A finger on a selected paragraph is dragging the selection, not swiping.
       if (getCloneSelection()) return;
       const touchStartY = e.touches[0]?.clientY ?? 0;
@@ -864,16 +867,18 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
             ? 'right'
             : null;
 
-      const action = zone
-        ? getParagraphActionForZone(zone, activePresentation ?? viewSettings)
-        : null;
+      const action =
+        zone && !viewSettings?.disableClick
+          ? getParagraphActionForZone(zone, activePresentation ?? viewSettings)
+          : null;
       const act = () => {
         if (action === 'prev') {
           eventDispatcher.dispatch('paragraph-prev', { bookKey });
         } else if (action === 'next') {
           eventDispatcher.dispatch('paragraph-next', { bookKey });
         } else {
-          // A tap in the neutral center zone reveals the controls so the exit
+          // A tap in the neutral center zone, or anywhere while Click to Paginate
+          // is off, reveals the controls so the exit
           // button stays reachable on touch after the bar has auto-hidden.
           eventDispatcher.dispatch('paragraph-show-controls', { bookKey });
         }

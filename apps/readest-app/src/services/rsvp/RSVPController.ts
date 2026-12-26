@@ -9,6 +9,7 @@ import {
   getChunkEnd,
   getPrevChunkStart,
 } from './utils';
+import { clearRsvpPosition, POSITION_KEY_PREFIX } from './persistence';
 import { compare as compareCFI } from 'foliate-js/epubcfi.js';
 import { XCFI } from '@/utils/xcfi';
 import { isRangeLike } from '@/utils/range';
@@ -39,7 +40,6 @@ const ESTIMATED_TTS_WPM_CEIL = 600;
 const ESTIMATED_MAX_WORDS_AHEAD = 60;
 const STORAGE_KEY_PREFIX = 'readest_rsvp_wpm_';
 const PUNCTUATION_PAUSE_KEY_PREFIX = 'readest_rsvp_pause_';
-const POSITION_KEY_PREFIX = 'readest_rsvp_pos_';
 const SPLIT_HYPHENS_KEY = 'readest_rsvp_split_hyphens';
 const CJK_CHAR_MODE_KEY = 'readest_rsvp_cjk_char_mode';
 const START_DELAY_KEY = 'readest_rsvp_start_delay';
@@ -83,6 +83,8 @@ export class RSVPController extends EventTarget {
   private playbackTimer: ReturnType<typeof setTimeout> | null = null;
   private countdownTimer: ReturnType<typeof setInterval> | null = null;
   private pendingStartWordIndex: number | null = null;
+  // A selection to start at, once its section is the one Speed Reading reads.
+  private pendingStartRange: Range | null = null;
   private countdown: number | null = null;
   // When the current run of playback began, for the warm-up ramp.
   private playbackStartTime: number | null = null;
@@ -433,7 +435,7 @@ export class RSVPController extends EventTarget {
   }
 
   private clearPositionFromStorage(): void {
-    localStorage.removeItem(`${POSITION_KEY_PREFIX}${this.bookId}`);
+    clearRsvpPosition(this.bookId);
   }
 
   seedPosition(position: RsvpPosition, currentLocationCfi?: string | null): void {
@@ -575,7 +577,16 @@ export class RSVPController extends EventTarget {
 
     let startIndex = 0;
 
-    if (this.pendingStartWordIndex !== null && this.pendingStartWordIndex < words.length) {
+    if (this.pendingStartRange) {
+      // The word the selection starts in, or the next one if it starts between words.
+      startIndex = this.linearScanWord(
+        words,
+        this.pendingStartRange,
+        this.view.renderer.primaryIndex,
+        0,
+      );
+      this.pendingStartRange = null;
+    } else if (this.pendingStartWordIndex !== null && this.pendingStartWordIndex < words.length) {
       startIndex = this.pendingStartWordIndex;
       this.pendingStartWordIndex = null;
     } else {
@@ -713,29 +724,39 @@ export class RSVPController extends EventTarget {
     this.emitStateChange();
   }
 
-  requestStart(selectionText?: string): void {
+  requestStart(): void {
     const savedPosition = this.loadPositionFromStorage();
     const hasSavedPosition = !!savedPosition?.cfi;
-    const hasSelection = !!selectionText && selectionText.trim().length > 0;
+    // Text selected in a loaded section is a place to start from: the one Speed
+    // Reading reads, or the next one, beside it on a spread or below it when scrolled.
+    const selection = this.view.renderer
+      .getContents?.()
+      .map(({ doc }) => doc.getSelection())
+      .find((s) => s && !s.isCollapsed);
+    const selectionRange = selection?.getRangeAt(0).cloneRange();
+    const selectionText = selectionRange?.toString().trim();
 
     this.dispatchEvent(
       new CustomEvent('rsvp-start-choice', {
         detail: {
           hasSavedPosition,
-          hasSelection,
-          selectionText: selectionText?.trim(),
+          hasSelection: !!selectionText,
+          selectionText,
+          selectionRange,
         } as RsvpStartChoice,
       }),
     );
   }
 
   startFromBeginning(): void {
+    this.pendingStartRange = null;
     this.clearPositionFromStorage();
     this.pendingStartWordIndex = null;
     this.start();
   }
 
   startFromSavedPosition(): void {
+    this.pendingStartRange = null;
     const savedPosition = this.loadPositionFromStorage();
     if (!savedPosition?.cfi) {
       this.start();
@@ -754,6 +775,7 @@ export class RSVPController extends EventTarget {
   }
 
   startFromCurrentPosition(): void {
+    this.pendingStartRange = null;
     this.clearPositionFromStorage();
     const words = this.extractWordsWithRanges();
 
@@ -767,79 +789,23 @@ export class RSVPController extends EventTarget {
     this.start();
   }
 
-  startFromSelection(selectionText: string): void {
+  startFromSelection(range: Range): void {
     this.clearPositionFromStorage();
-    const words = this.extractWordsWithRanges();
-    const selectionIndex = this.findWordIndexBySelection(words, selectionText);
-    this.pendingStartWordIndex = selectionIndex >= 0 ? selectionIndex : null;
+    this.pendingStartRange = range;
+    const { renderer } = this.view;
+    const contents = renderer.getContents?.() ?? [];
+    const doc = range.startContainer.ownerDocument;
+    const section = contents.find((c) => c.doc === doc)?.index;
+    // Speed Reading reads the first document listed for the primary section:
+    // a huge chapter renders as chunks that share its index.
+    const reading = contents.find((c) => c.index === renderer.primaryIndex)?.doc;
+    if (section !== undefined && doc !== reading) {
+      // Selected in the next chapter or chunk: go there first, as Resume does.
+      const cfi = this.view.getCFI(section, range);
+      this.dispatchEvent(new CustomEvent('rsvp-navigate-to-resume', { detail: { cfi } }));
+      return;
+    }
     this.start();
-  }
-
-  private findWordIndexBySelection(words: RsvpWord[], selectionText: string): number {
-    if (!selectionText || words.length === 0) return -1;
-
-    const cleanSelection = selectionText.trim();
-    if (!cleanSelection) return -1;
-
-    const hasCJK = containsCJK(cleanSelection);
-
-    if (hasCJK) {
-      const selectionLower = cleanSelection.toLowerCase();
-
-      for (let i = 0; i < words.length; i++) {
-        let continuousText = '';
-        for (let j = i; j < Math.min(i + 20, words.length); j++) {
-          continuousText += words[j]!.text;
-          if (continuousText.toLowerCase().includes(selectionLower)) {
-            return i;
-          }
-        }
-      }
-
-      const firstChars = cleanSelection.slice(0, Math.min(3, cleanSelection.length)).toLowerCase();
-      for (let i = 0; i < words.length; i++) {
-        if (words[i]!.text.toLowerCase().includes(firstChars)) {
-          return i;
-        }
-      }
-
-      return -1;
-    }
-
-    const cleanSelectionLower = cleanSelection.toLowerCase();
-    const selectionWords = cleanSelectionLower.split(/\s+/);
-    if (selectionWords.length === 0) return -1;
-
-    const firstSelectionWord = selectionWords[0]!;
-
-    for (let i = 0; i < words.length; i++) {
-      const word = words[i]!;
-      const cleanWord = word.text.toLowerCase().replace(/[^\w]/g, '');
-      const cleanFirstWord = firstSelectionWord.replace(/[^\w]/g, '');
-
-      if (
-        cleanWord === cleanFirstWord ||
-        cleanWord.includes(cleanFirstWord) ||
-        cleanFirstWord.includes(cleanWord)
-      ) {
-        if (selectionWords.length === 1) return i;
-
-        let matchCount = 1;
-        for (let j = 1; j < selectionWords.length && i + j < words.length; j++) {
-          const nextWord = words[i + j]!.text.toLowerCase().replace(/[^\w]/g, '');
-          const nextSelectionWord = selectionWords[j]!.replace(/[^\w]/g, '');
-          if (nextWord === nextSelectionWord || nextWord.includes(nextSelectionWord)) {
-            matchCount++;
-          } else {
-            break;
-          }
-        }
-
-        if (matchCount >= Math.ceil(selectionWords.length / 2)) return i;
-      }
-    }
-
-    return -1;
   }
 
   increaseSpeed(): void {
