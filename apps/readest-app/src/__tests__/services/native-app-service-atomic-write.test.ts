@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, test, expect, vi, beforeEach } from 'vitest';
+import { DATA_SUBDIR } from '@/services/constants';
 
 const invokeMock = vi.fn().mockResolvedValue(undefined);
 const writeTextFileMock = vi.fn().mockResolvedValue(undefined);
@@ -41,7 +42,7 @@ describe('nativeFileSystem.writeFile with atomic', () => {
     await nativeFileSystem.writeFile('library.json', 'Books', '[]', { atomic: true });
 
     expect(invokeMock).toHaveBeenCalledWith('write_file_atomic', {
-      path: '/data/user/0/com.bilingify.readest/Readest/Books/library.json',
+      path: `/data/user/0/com.bilingify.readest/${DATA_SUBDIR}/Books/library.json`,
       contents: '[]',
     });
     expect(writeTextFileMock).not.toHaveBeenCalled();
@@ -59,7 +60,7 @@ describe('nativeFileSystem.writeFile with atomic', () => {
   test('keeps the plain write without it', async () => {
     await nativeFileSystem.writeFile('hash/nav.json', 'Books', '{}');
 
-    expect(writeTextFileMock).toHaveBeenCalledWith('Readest/Books/hash/nav.json', '{}', {
+    expect(writeTextFileMock).toHaveBeenCalledWith(`${DATA_SUBDIR}/Books/hash/nav.json`, '{}', {
       baseDir: 14,
     });
     expect(invokeMock).not.toHaveBeenCalledWith('write_file_atomic', expect.anything());

@@ -1,6 +1,12 @@
 import posthog, { type CaptureResult } from 'posthog-js';
 import { afterEach, expect, it, vi } from 'vitest';
 
+// Gratis disables telemetry by policy; enable it here to cover the URL scrubbing.
+vi.mock('@/config/appConfig', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/config/appConfig')>();
+  return { ...actual, APP_TELEMETRY_ENABLED: true };
+});
+
 afterEach(() => vi.unstubAllEnvs());
 
 it('sends page addresses without what comes after the path', async () => {

@@ -1,4 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
+import { DATA_SUBDIR } from '@/services/constants';
 
 const osMock = vi.hoisted(() => ({ type: 'android' }));
 const fsWriteFileMock = vi.fn();
@@ -40,7 +41,7 @@ vi.mock('@/utils/bridge', async (importOriginal) => ({
   copyURIToPath: (...args: unknown[]) => copyURIToPathMock(...args),
 }));
 
-const BOOK = 'Readest/Books/hash/book.epub';
+const BOOK = `${DATA_SUBDIR}/Books/hash/book.epub`;
 const MB = 1024 * 1024;
 
 /** Stands in for PageFileWriter.kt: appends each message to the cache file it names. */

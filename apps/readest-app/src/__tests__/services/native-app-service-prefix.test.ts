@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { test, expect, vi } from 'vitest';
+import { DATA_SUBDIR } from '@/services/constants';
 
 const appDataDir = vi.fn(() => Promise.resolve('/data/user/0/com.bilingify.readest'));
 const join = vi.fn((...parts: string[]) => Promise.resolve(parts.join('/')));
@@ -18,7 +19,9 @@ import { nativeFileSystem } from '@/services/nativeAppService';
 test('resolves a base prefix once', async () => {
   const prefixes = await Promise.all([1, 2, 3].map(() => nativeFileSystem.getPrefix('Books')));
 
-  expect(prefixes).toEqual(Array(3).fill('/data/user/0/com.bilingify.readest/Readest/Books'));
+  expect(prefixes).toEqual(
+    Array(3).fill(`/data/user/0/com.bilingify.readest/${DATA_SUBDIR}/Books`),
+  );
   expect(appDataDir).toHaveBeenCalledTimes(1);
   expect(join).toHaveBeenCalledTimes(1);
 });
@@ -42,6 +45,6 @@ test('looks a prefix up again after a failed lookup', async () => {
   await expect(nativeFileSystem.getPrefix('Fonts')).rejects.toThrow('no data directory');
 
   expect(await nativeFileSystem.getPrefix('Fonts')).toBe(
-    '/data/user/0/com.bilingify.readest/Readest/Fonts',
+    `/data/user/0/com.bilingify.readest/${DATA_SUBDIR}/Fonts`,
   );
 });
