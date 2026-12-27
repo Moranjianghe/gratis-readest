@@ -341,11 +341,22 @@ export const getLibraryTags = (books: Book[]): string[] =>
     a.localeCompare(b),
   );
 
-export type TagSelectionState = 'all' | 'some' | 'none';
+type TagSelectionState = 'all' | 'some' | 'none';
 
-export const getTagSelectionState = (books: Book[], tag: string): TagSelectionState => {
-  const count = books.filter((book) => getBookTags(book).includes(tag)).length;
-  return count === 0 ? 'none' : count === books.length ? 'all' : 'some';
+export const getTagSelectionStates = (
+  books: Book[],
+  tags: string[],
+): Record<string, TagSelectionState> => {
+  const counts = new Map<string, number>();
+  for (const book of books) {
+    for (const tag of getBookTags(book)) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+  }
+  return Object.fromEntries(
+    tags.map((tag) => {
+      const count = counts.get(tag);
+      return [tag, !count ? 'none' : count === books.length ? 'all' : 'some'];
+    }),
+  );
 };
 
 // Applied to the selected books only, never to the rest of the library.
@@ -1312,17 +1323,59 @@ export const compareSortValues = (
   return 0;
 };
 
-/**
- * Create a sorter for groups themselves based on sort criteria.
- */
-export const createGroupSorter =
-  (sortBy: LibrarySortByType, uiLanguage: string, groupBy?: LibraryGroupByType) =>
-  (a: BooksGroup, b: BooksGroup): number => {
-    const aValue = getGroupSortValue(a, sortBy, groupBy);
-    const bValue = getGroupSortValue(b, sortBy, groupBy);
-
-    return compareSortValues(aValue, bValue, uiLanguage, sortBy);
+/** Compare groups with each other and with books outside a group. */
+export const createGroupSorter = (
+  sortBy: LibrarySortByType,
+  uiLanguage: string,
+  groupBy?: LibraryGroupByType,
+  ascending = true,
+  pageDurations?: Readonly<Record<string, number>>,
+  order?: LibrarySortCriterion[],
+) => {
+  // A group may be compared many times. Its books can change between sorts.
+  const values = new Map<BooksGroup, Partial<Record<LibrarySortByType, string | number>>>();
+  const timeLeft = (book: Book) =>
+    getDisplayedTimeRemaining(book, pageDurations?.[book.hash]) ?? Infinity;
+  const value = (item: Book | BooksGroup, by: LibrarySortByType) => {
+    if (!('books' in item)) {
+      if (order?.length && by === LibrarySortByType.TimeRemaining) return timeLeft(item);
+      if (order?.length && by === LibrarySortByType.Series) return item.metadata?.series || '';
+      return getBookSortValue(item, by);
+    }
+    let cached = values.get(item);
+    if (!cached) {
+      cached = {};
+      values.set(item, cached);
+    }
+    return (cached[by] ??=
+      order?.length && by === LibrarySortByType.TimeRemaining
+        ? Math.min(...item.books.map(timeLeft))
+        : getGroupSortValue(item, by, groupBy));
   };
+
+  return (a: Book | BooksGroup, b: Book | BooksGroup): number => {
+    if (!order?.length) {
+      const cmp = compareSortValues(value(a, sortBy), value(b, sortBy), uiLanguage, sortBy);
+      return ascending ? cmp : -cmp;
+    }
+    for (const criterion of order) {
+      const aValue = value(a, criterion.by);
+      const bValue = value(b, criterion.by);
+      let cmp = compareSortValues(aValue, bValue, uiLanguage, criterion.by);
+      // Place the group before its own series. A title tiebreaker here can make the order cyclic.
+      if (cmp === 0 && criterion.by === LibrarySortByType.Series) {
+        cmp = Number('books' in b) - Number('books' in a);
+      }
+      if (cmp === 0 || Number.isNaN(cmp)) continue;
+      // Books without a displayed time stay last in both directions.
+      const missingTime =
+        criterion.by === LibrarySortByType.TimeRemaining &&
+        Number.isFinite(aValue) !== Number.isFinite(bValue);
+      return missingTime || criterion.ascending ? cmp : -cmp;
+    }
+    return 0;
+  };
+};
 
 export type BookContextMenuItemId =
   | 'select'

@@ -448,6 +448,7 @@ export const DEFAULT_BOOK_FONT: BookFont = {
   ignorePublisherFonts: [],
   defaultFont: 'Serif',
   defaultCJKFont: 'LXGW WenKai GB Screen',
+  fallbackFonts: [],
   defaultFontSize: 16,
   minimumFontSize: 8,
   fontWeight: 400,
