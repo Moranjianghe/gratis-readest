@@ -2,7 +2,11 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { useEnv } from '@/context/EnvContext';
 import { HIGHLIGHT_COLOR_HEX, SYNC_NOTES_INTERVAL_SEC } from '@/services/constants';
-import { GrimmoryClient, grimmoryAccountKey } from '@/services/grimmory/GrimmoryClient';
+import {
+  GrimmoryClient,
+  grimmoryAccountKey,
+  grimmoryConnection,
+} from '@/services/grimmory/GrimmoryClient';
 import { GrimmorySyncStore } from '@/services/grimmory/GrimmorySyncStore';
 import { runGrimmoryPass } from '@/services/grimmory/notesPass';
 import { recordExchange } from '@/services/sync/dataFlow/log';
@@ -16,6 +20,7 @@ import type { GrimmorySettings } from '@/types/settings';
 import { getIndexFromCfi } from '@/utils/cfi';
 import { eventDispatcher } from '@/utils/event';
 import { throttle } from '@/utils/throttle';
+import { isSectionLoaded } from '../utils/annotatorUtil';
 import { useWindowActiveChanged } from './useWindowActiveChanged';
 
 /**
@@ -24,9 +29,7 @@ import { useWindowActiveChanged } from './useWindowActiveChanged';
  */
 export const isPassEnabled = (grimmory: GrimmorySettings) =>
   grimmory.enabled &&
-  !!grimmory.serverUrl &&
-  !!grimmory.username &&
-  !!grimmory.password &&
+  !!grimmoryConnection(grimmory) &&
   (grimmory.syncNotes || grimmory.syncBookStates || grimmory.syncStats);
 
 /**
@@ -52,11 +55,12 @@ export const useGrimmoryNotesSync = (bookKey: string) => {
 
   const grimmory = settings.grimmory;
   const target = useMemo(() => {
-    if (!appService || !isPassEnabled(grimmory)) return null;
+    const connection = grimmoryConnection(grimmory);
+    if (!appService || !connection || !isPassEnabled(grimmory)) return null;
     return {
-      client: new GrimmoryClient(grimmory),
+      client: new GrimmoryClient(connection),
       store: new GrimmorySyncStore(appService),
-      account: grimmoryAccountKey(grimmory),
+      account: grimmoryAccountKey(connection),
     };
   }, [appService, grimmory]);
 
@@ -88,7 +92,7 @@ export const useGrimmoryNotesSync = (bookKey: string) => {
       setConfig(bookKey, { booknotes: Array.from(byId.values()) });
       for (const note of applied) {
         if (note.type !== 'annotation' || note.deletedAt || !note.cfi) continue;
-        if (getIndexFromCfi(note.cfi) !== view?.renderer.primaryIndex) continue;
+        if (!isSectionLoaded(view, getIndexFromCfi(note.cfi))) continue;
         // Redraw it, so an edited color or style shows.
         view.addAnnotation(note, true);
         view.addAnnotation(note);

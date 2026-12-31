@@ -82,7 +82,17 @@ describe('mdictProvider', () => {
     expect(shadowText.length).toBeGreaterThan(0);
   });
 
-  // Words are stored in blocks; these are the last words of the sample's three.
+  // Words are stored in blocks; this one starts the second of the sample's three (#9825).
+  it('finds the first word of a block', async () => {
+    const provider = createMdictProvider({ dict: buildDict(false), fs: makeFs() });
+    const outcome = await provider.lookup('follow through on', {
+      signal: new AbortController().signal,
+      container: document.createElement('div'),
+    });
+    expect(outcome).toMatchObject({ ok: true, headword: 'follow through on' });
+  });
+
+  // These are the last words of the sample's three.
   it.each([
     'follow through',
     'rat',
@@ -114,6 +124,26 @@ describe('mdictProvider', () => {
     });
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) expect(outcome.reason).toBe('empty');
+  });
+
+  it('gives the headwords near a missing word, across the blocks of the file', async () => {
+    const provider = createMdictProvider({ dict: buildDict(false), fs: makeFs() });
+    const { MDX } = await import('js-mdict');
+    const mdx = await MDX.create(await readMdxFile(), { lazy: true });
+    const [before, after] = await Promise.all(
+      [0, 1].map((index) => mdx.lookupPartialKeyBlockListByKeyInfoId(index)),
+    );
+    // A word that belongs between the first two blocks is close to both.
+    const last = before!.at(-1)!.keyText;
+    // Chrome 92 to 96 and Safari 15.2 don't have it.
+    vi.spyOn(Array.prototype, 'findLastIndex').mockImplementation(() => {
+      throw new TypeError('findLastIndex is not a function');
+    });
+    const near = (await provider.headwordsNear?.(`${last}a`))!;
+    vi.restoreAllMocks();
+    expect(near.slice(near.lastIndexOf(last)).slice(0, 2)).toEqual([last, after![0]!.keyText]);
+    expect(await provider.headwordsNear?.('look upon with')).toContain('look upon');
+    expect(await provider.headwordsNear?.('')).toContain('abandon');
   });
 
   it('shares the parsed instance across consecutive lookups', async () => {

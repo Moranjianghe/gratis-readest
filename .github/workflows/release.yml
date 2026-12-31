@@ -410,6 +410,7 @@ jobs:
           pnpm tauri android init
           pnpm tauri icon ../../data/icons/readest-book.png
           git checkout .
+          scripts/fetch-neutts-android.sh
 
       - name: build Android packages
         if: matrix.config.release == 'android'

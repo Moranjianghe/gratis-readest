@@ -60,14 +60,16 @@ const renderPanel = (settings: Record<string, unknown> = {}) => {
     for (const settings of [h.viewSettings, ...others]) settings[key as string] = value;
   });
 };
+// By label: looking for a role works out the name of every button in the panel,
+// which took seconds on a busy machine (#9876).
 const rows = () =>
   screen
-    .queryAllByRole('button', { name: /^Remove / })
+    .queryAllByLabelText(/^Remove /, { selector: 'button' })
     .map((button) => button.getAttribute('aria-label')!.replace('Remove ', ''));
 const menu = () =>
   within(document.querySelector<HTMLElement>('[data-setting-id="settings.font.fallbackFonts"]')!);
-const add = (font: string) =>
-  act(async () => fireEvent.click(menu().getByRole('button', { name: font })));
+const option = (font: string) => menu().queryByLabelText(font, { selector: '[role="button"]' });
+const add = (font: string) => act(async () => fireEvent.click(option(font)!));
 const saved = () => h.saveViewSettings.mock.calls.map((call) => (call as unknown[]).slice(2));
 
 beforeEach(() => {
@@ -87,7 +89,7 @@ describe('Fallback Fonts', () => {
       ['fallbackFonts', ['Plane 3']],
       ['fallbackFonts', ['Plane 3', 'Plane 2']],
     ]);
-    expect(menu().queryByRole('button', { name: 'Plane 2' })).toBeNull();
+    expect(option('Plane 2')).toBeNull();
   });
 
   it('lays the book out again for the first one only', async () => {
@@ -95,7 +97,7 @@ describe('Fallback Fonts', () => {
     await add('Plane 3');
     expect(h.recreateViewer).toHaveBeenCalledTimes(1);
     await add('Plane 2');
-    fireEvent.click(screen.getByRole('button', { name: 'Remove Plane 3' }));
+    fireEvent.click(screen.getByLabelText('Remove Plane 3', { selector: 'button' }));
     expect(h.recreateViewer).toHaveBeenCalledTimes(1);
   });
 
@@ -118,7 +120,9 @@ describe('Fallback Fonts', () => {
 
   it('removes a font', async () => {
     renderPanel({ fallbackFonts: ['Plane 3', 'Plane 2'] });
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Remove Plane 3' })));
+    await act(async () =>
+      fireEvent.click(screen.getByLabelText('Remove Plane 3', { selector: 'button' })),
+    );
     expect(rows()).toEqual(['Plane 2']);
     expect(saved()).toEqual([['fallbackFonts', ['Plane 2']]]);
   });

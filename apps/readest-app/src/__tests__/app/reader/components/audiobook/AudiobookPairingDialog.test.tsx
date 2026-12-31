@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import AudiobookPairingDialog from '@/app/reader/components/audiobook/AudiobookPairingDialog';
 import type { BookDoc } from '@/libs/document';
 import type { AudiobookChapter, PairedAudiobook } from '@/types/book';
+import { eventDispatcher } from '@/utils/event';
 
 const h = vi.hoisted(() => {
   const chapters: AudiobookChapter[] = Array.from({ length: 300 }, (_, index) => ({
@@ -154,6 +155,36 @@ describe('AudiobookPairingDialog', () => {
     expect(container.querySelectorAll('[role="option"]')).toHaveLength(301);
   });
 
+  // The dialog around it closes on both keys, and drops the edited rows.
+  it.each([
+    ['Escape', () => void fireEvent.keyDown(document.activeElement!, { key: 'Escape' })],
+    [
+      'Back',
+      () => act(() => void eventDispatcher.dispatchSync('native-key-down', { keyName: 'Back' })),
+    ],
+  ])('keeps %s for an open audio chapter picker', (_key, press) => {
+    const smallDoc = { toc: bookDoc.toc!.slice(0, 3) } as BookDoc;
+    render(
+      <AudiobookPairingDialog bookKey='book-hash-view' bookDoc={smallDoc} onClose={vi.fn()} />,
+    );
+    const dialogKey = vi.fn();
+    screen.getByRole('dialog').addEventListener('keydown', dialogKey);
+    eventDispatcher.onSync('native-key-down', dialogKey);
+    onTestFinished(() => eventDispatcher.offSync('native-key-down', dialogKey));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Mapping' }));
+    const row = screen.getByRole('button', { name: 'Audio for Chapter 1' });
+    fireEvent.click(row);
+    expect(screen.queryByRole('listbox')).not.toBeNull();
+
+    press();
+    expect(dialogKey, 'the dialog gets no key').not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(document.activeElement).toBe(row);
+
+    press();
+    expect(dialogKey).toHaveBeenCalledTimes(1);
+  });
+
   it('adds new audio files to a local pairing and keeps its existing rows', async () => {
     const episode = (fileId: string, number: number): AudiobookChapter => ({
       id: `${fileId}:0`,
@@ -241,6 +272,36 @@ describe('AudiobookPairingDialog', () => {
       { ebookChapterId: 'chapter-2.xhtml', audioChapterId: 'audio-2:0' },
       { ebookChapterId: 'chapter-3.xhtml', audioChapterId: 'audio-1:0' },
     ]);
+  });
+
+  it('keeps the copy of a picked recording for its previews until the dialog closes', async () => {
+    const events: string[] = [];
+    const picked = Object.assign(new File(['new'], 'ep2.mp3', { type: 'audio/mpeg' }), {
+      close: async () => void events.push('close'),
+      discardTemporaryCopy: async () => void events.push('discard'),
+    });
+    h.appService = {
+      isIOSApp: false,
+      loadLibraryBooks: vi.fn().mockResolvedValue([]),
+      openFile: vi.fn().mockResolvedValue(picked),
+    };
+    h.selectFiles.mockResolvedValue({ files: [{ path: 'content://com.example/ep2.mp3' }] });
+    h.parseAudiobookFile.mockImplementation(async (file: File, id: string) => ({
+      id,
+      name: file.name,
+      duration: 60,
+      chapters: [{ id: `${id}:0`, fileId: id, label: 'Episode 2', start: 0, end: 60 }],
+    }));
+
+    const { unmount } = render(
+      <AudiobookPairingDialog bookKey='book-hash-view' bookDoc={bookDoc} onClose={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Add Audio' }));
+    await screen.findByText('Review Chapter Mapping');
+    expect(events).toEqual([]);
+
+    unmount();
+    await waitFor(() => expect(events).toEqual(['close', 'discard']));
   });
 
   it('offers Add Audio only for a pairing kept on this device', () => {

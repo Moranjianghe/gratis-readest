@@ -27,6 +27,7 @@ import { splitLibraryOpenIds } from '@/utils/audiobook';
 import { uniqueId } from '@/utils/misc';
 import { notifyLaunchReady } from '@/utils/launchReady';
 import { eventDispatcher } from '@/utils/event';
+import { releaseScreen } from '@/utils/holdScreen';
 import { transitionAway } from '@/utils/viewTransition';
 import {
   closeReaderWindowOrGoToLibrary,
@@ -152,6 +153,7 @@ const ReaderContent: React.FC<{ ids?: string; settings: SystemSettings }> = ({ i
     initViewState(envConfig, id, key, isPrimary).catch((error) => {
       console.log('Error initializing book', key, error);
       setErrorLoading(true);
+      releaseScreen();
       eventDispatcher.dispatch('toast', {
         message: _('Unable to open book'),
         callback: async () => {
@@ -350,7 +352,7 @@ const ReaderContent: React.FC<{ ids?: string; settings: SystemSettings }> = ({ i
       await saveOrAsk(async () => {
         // Read at each try: they can change in another window while it asks.
         await saveConfig(envConfig, bookKey, config, useSettingsStore.getState().settings);
-        // saveConfig defers the library.json write by up to 30s, and closing the
+        // saveConfig defers the library.json write by minutes, and closing the
         // last window quits the app on Windows/Linux before it lands: the shelf
         // then shows the old progress on the next launch (#6623).
         await flushPendingLibrarySave();

@@ -30,10 +30,15 @@ export interface NativePaperCommand {
   rtl?: boolean;
   progress?: number;
   grabY?: number;
+  /** Where on the page the finger went down, 0 at its top. */
+  row?: number;
   commit?: boolean;
   velocity?: number;
   columns?: number;
   flip?: boolean;
+  slide?: boolean;
+  /** How far the finger had gone when it took the page, in page widths. */
+  origin?: number;
   keepCover?: boolean;
   allowActive?: boolean;
 }
@@ -46,9 +51,10 @@ export interface NativePaperResult {
   keys?: string[];
 }
 type Rect = { x: number; y: number; width: number; height: number };
-type Session = { id: number; released: boolean; progress: number; grabY: number };
+type Session = { id: number; released: boolean; progress: number; grabY: number; row: number };
 type Scene = {
   session: Session;
+  style: CapturedTurnStyle;
   forward: boolean;
   navigated: boolean;
   started: boolean;
@@ -105,10 +111,10 @@ export class NativePageTurn extends CapturedPageTurn {
     super(host);
   }
 
-  /** Require Curl, an enabled native layout, and page identities. Without
+  /** Require a layered style, an enabled native layout, and page identities. Without
    * previews (fixed layout), each new page is captured after navigating under the cover. */
   #eligible(style: CapturedTurnStyle) {
-    return style === 'curl' && this.native.enabled() && !!this.native.renderer.getPageTurnKey;
+    return style !== 'push' && this.native.enabled() && !!this.native.renderer.getPageTurnKey;
   }
   /** Report whether this turn uses the native queue rather than captured-page fallback. */
   canQueueNativeTurn(style: CapturedTurnStyle | null) {
@@ -125,9 +131,12 @@ export class NativePageTurn extends CapturedPageTurn {
       ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
       : null;
   }
-  /** Resolve a page identity within the current paginator layout. */
+  /** Resolve a page identity within the current paginator layout. A fixed-layout
+   * page keeps its name at every zoom, but not its pixels. */
   #key(delta = 0) {
-    return this.native.renderer.getPageTurnKey?.(delta) ?? null;
+    const { renderer } = this.native;
+    const key = renderer.getPageTurnKey?.(delta) ?? null;
+    return key && renderer.scaleFactor !== undefined ? `${key}@${renderer.scaleFactor}` : key;
   }
   /** Reject capture after disposal or while the host blocks interaction. */
   #allowed() {
@@ -395,6 +404,7 @@ export class NativePageTurn extends CapturedPageTurn {
     forward: boolean,
     rtl: boolean,
     style: CapturedTurnStyle = 'curl',
+    origin = 0,
   ): Promise<boolean> {
     if (!this.#eligible(style)) return super.beginDrag(forward, rtl, style);
     this.#claim();
@@ -407,7 +417,13 @@ export class NativePageTurn extends CapturedPageTurn {
     if (this.#scene && !this.#session)
       void this.#call({ op: 'complete', turnId: this.#scene.session.id }).catch(() => {});
     if (this.#session) void this.endDrag(false).catch(() => {});
-    const session: Session = { id: ++this.#turn, released: false, progress: 0, grabY: 0.5 };
+    const session: Session = {
+      id: ++this.#turn,
+      released: false,
+      progress: 0,
+      grabY: 0.5,
+      row: 0.5,
+    };
     this.#session = session;
     if (this.#warming) {
       const wantedDelta = forward ? 1 : -1;
@@ -427,6 +443,7 @@ export class NativePageTurn extends CapturedPageTurn {
       if (!rect || !key) return false;
       const scene: Scene = {
         session,
+        style,
         forward,
         navigated: false,
         started: false,
@@ -436,7 +453,7 @@ export class NativePageTurn extends CapturedPageTurn {
       };
       this.#scene = scene;
       try {
-        await this.host.onBeforeCapture?.('curl');
+        await this.host.onBeforeCapture?.(style);
         let destination = this.#key(forward ? 1 : -1);
         const resident = !!destination && this.#keys.has(key) && this.#keys.has(destination);
         if (!(await this.#capture(key, rect))) return false;
@@ -445,7 +462,7 @@ export class NativePageTurn extends CapturedPageTurn {
             const covered = await this.#call({ op: 'cover', key, turnId: session.id, ...rect });
             if (covered.ready === false) throw new Error('Native paper ownership changed');
           }
-          await this.host.onCovered?.('curl', true);
+          await this.host.onCovered?.(style, true);
         }
         if (!this.#allowed()) return false;
         if (destination && !this.#keys.has(destination) && this.native.renderer.previewPage) {
@@ -480,10 +497,14 @@ export class NativePageTurn extends CapturedPageTurn {
           rtl,
           progress: startProgress,
           grabY: startGrabY,
+          // Native has not seen where the touch that created it went down.
+          row: session.row,
           // A spread turns its outer column as a leaf hinged at the spine.
           columns: this.host.getColumnCount?.() ?? 1,
           // The native scene may still curl, e.g. a spread.
           flip: this.host.isPageFlip?.() ?? false,
+          slide: style === 'slide',
+          origin,
         });
         if (result.ready === false) throw new Error('Native paper scene was not started');
         if (this.#dead || this.#scene !== scene || !this.#allowed()) return false;
@@ -497,9 +518,9 @@ export class NativePageTurn extends CapturedPageTurn {
           !session.released &&
           (session.progress !== startProgress || session.grabY !== startGrabY)
         ) {
-          this.moveDrag(session.progress, session.grabY);
+          this.moveDrag(session.progress, session.grabY, session.row);
         }
-        if (resident) await this.host.onCovered?.('curl', true);
+        if (resident) await this.host.onCovered?.(style, true);
         return true;
       } catch (error) {
         await this.#restore(scene);
@@ -528,14 +549,15 @@ export class NativePageTurn extends CapturedPageTurn {
   }
 
   /** Coalesce JavaScript drag poses only when native touch tracking is unavailable. */
-  override moveDrag(progress: number, grabY: number) {
+  override moveDrag(progress: number, grabY: number, row = 0.5) {
     const session = this.#session;
     if (!session) {
-      super.moveDrag(progress, grabY);
+      super.moveDrag(progress, grabY, row);
       return;
     }
     session.progress = Math.max(0, Math.min(1, progress));
     session.grabY = grabY;
+    session.row = row;
     const scene = this.#scene;
     if (
       !scene ||
@@ -553,6 +575,7 @@ export class NativePageTurn extends CapturedPageTurn {
           turnId: session.id,
           progress: session.progress,
           grabY: session.grabY,
+          row: session.row,
         }).catch(() => {});
     });
   }
@@ -615,7 +638,7 @@ export class NativePageTurn extends CapturedPageTurn {
         // must not undo a committed turn or repeat an already completed rollback.
         scene.navigated = false;
         if (confirmed) this.#lastForward = scene.forward;
-        if (!confirmed) await this.host.onCancelled?.('curl');
+        if (!confirmed) await this.host.onCancelled?.(scene.style);
         // When another turn is already queued behind this one, keep the native
         // cover up instead of dropping it and re-covering for the next page.
         const keepCover =
@@ -680,7 +703,7 @@ export class NativePageTurn extends CapturedPageTurn {
     this.#keys.clear();
     try {
       if (scene.navigated && !this.#dead) await this.#navigate(!scene.forward);
-      await this.host.onCancelled?.('curl');
+      await this.host.onCancelled?.(scene.style);
     } finally {
       await this.#call({ op: 'finish', turnId: scene.session.id }).catch(() => {});
       if (coverHeld) await this.#call({ op: 'idle' }).catch(() => {});

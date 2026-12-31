@@ -50,6 +50,7 @@ mod eink_identity;
 mod epub_parser;
 #[cfg(desktop)]
 mod file_reveal;
+mod font_preview;
 #[cfg(all(target_os = "linux", any(feature = "cef", test)))]
 mod linux_display;
 #[cfg(all(target_os = "linux", any(feature = "cef", test)))]
@@ -59,6 +60,7 @@ mod localsend;
 mod macos;
 mod media_proxy;
 mod mobi_parser;
+mod neutts;
 mod nightly_update;
 mod parser_common;
 mod pdf_parser;
@@ -130,7 +132,7 @@ fn allow_dir_in_scopes<R: tauri::Runtime>(app: &AppHandle<R>, dir: &PathBuf) {
 ///
 /// Security:
 ///
-///   - On desktop, this command refuses to extend `asset_protocol_scope`
+///   - On desktop and Android, this command refuses to extend `asset_protocol_scope`
 ///     for any path that is not already allowed in `fs_scope`. The
 ///     `fs_scope` there is populated only by the Tauri `dialog` plugin
 ///     (when the user picks through the OS picker) or by
@@ -209,9 +211,18 @@ fn allow_paths_in_scopes<R: tauri::Runtime>(
     }
     #[cfg(target_os = "android")]
     {
-        // Android picker already routes through register_select_directory_callback
-        // for directories; files go through SAF / content-URIs and don't use
-        // asset_protocol_scope. Nothing to do here.
+        // Files go through SAF / content-URIs. The folder picker allows a folder
+        // in both scopes (register_select_directory_callback), but only fs_scope
+        // is kept for the next start, and `rangefile` checks the other one.
+        if _is_directory {
+            for path in _paths {
+                if !_app.fs_scope().is_allowed(&path) {
+                    log::warn!("allow_paths_in_scopes refused (path not in fs_scope): {path:?}");
+                } else if let Err(e) = _app.asset_protocol_scope().allow_directory(&path, true) {
+                    log::error!("Failed to allow directory in asset_protocol_scope: {e}");
+                }
+            }
+        }
     }
 }
 
@@ -655,8 +666,9 @@ pub fn run() {
         // user namespaces are restricted (Ubuntu 24.04+) that needs a
         // root-owned setuid chrome-sandbox, which only the deb installs:
         // Flatpak, Nix and unpacked builds would abort at startup instead.
-        let cef =
-            tauri_runtime_cef::Cef::default().sandbox(tauri_runtime_cef::SandboxPolicy::Disabled);
+        let cef = tauri_runtime_cef::Cef::default()
+            .enable_features(["JXLImageFormat"])
+            .sandbox(tauri_runtime_cef::SandboxPolicy::Disabled);
         // `READEST_CDP_PORT=9222` starts CEF's DevTools protocol server on that
         // port, so a debugger or test driver can attach over the Chrome DevTools
         // Protocol on 127.0.0.1 (see docs/testing.md). The runtime refuses a
@@ -762,6 +774,11 @@ pub fn run() {
             nightly_update::verify_update_signature,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             nightly_update::install_nightly_update,
+            neutts::neutts_status,
+            neutts::neutts_install,
+            neutts::neutts_uninstall,
+            neutts::neutts_synthesize,
+            neutts::neutts_unload,
         ])
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_persisted_scope::init())
@@ -780,7 +797,8 @@ pub fn run() {
         // Serves local file byte-ranges to `RemoteFile` via `?path=&start=&end=`
         // (range-in-URL, not a `Range` header) so Android's WebView doesn't
         // re-apply the offset. Scope-gated by `asset_protocol_scope`.
-        .register_asynchronous_uri_scheme_protocol(range_file::SCHEME, range_file::handle);
+        .register_asynchronous_uri_scheme_protocol(range_file::SCHEME, range_file::handle)
+        .register_asynchronous_uri_scheme_protocol(font_preview::SCHEME, font_preview::handle);
 
     #[cfg(desktop)]
     let builder = builder.plugin(
@@ -870,9 +888,9 @@ pub fn run() {
             .build(),
     );
 
-    #[cfg(all(target_os = "android", not(dev)))]
+    #[cfg(all(any(target_os = "android", target_os = "ios"), not(dev)))]
     let context = tauri::tauri_build_context!();
-    #[cfg(not(all(target_os = "android", not(dev))))]
+    #[cfg(not(all(any(target_os = "android", target_os = "ios"), not(dev))))]
     let context = tauri::generate_context!();
 
     builder

@@ -16,14 +16,14 @@ import { measurePageTurn, type PageTurnMeasurement } from './pageTurnDiagnostics
  *   navigate instantly under it → animate/scrub the turn → dispose.
  *
  * Two overlay renderers share the pipeline: the WebGL mesh curl, and the
- * flat slide. Mobile Tauri keeps both here so the decoded outgoing page can
- * be prepared before a gesture; web and desktop builds can use browser View
- * Transitions for the slide.
+ * flat slide. Web and desktop builds can use browser View Transitions for the
+ * slide. Mobile Tauri draws both natively (`NativePageTurn`), and comes here
+ * only for vertical text and for three or more columns.
  *
  * A backward curl returns the previous sheet around the same book spine.
  * It captures that sheet underneath the outgoing cover before reversing the
  * deformation. Slide and push mirror the outgoing page's motion, as does the
- * curl where the host can't cover the page for that capture.
+ * curl of a host without `coverRegion`.
  *
  * The controller only orchestrates DOM + rendering; the host callbacks
  * supply the platform pieces (native capture, instant navigation,
@@ -130,6 +130,8 @@ interface TurnRenderer {
   selectAdjacent?(forward: boolean): boolean;
   /** Whether an idle GPU surface survived context eviction. */
   isUsable?(): boolean;
+  /** The pose that has moved the page's edge as far as the finger; without it the pose is the distance. */
+  follow?(distance: number, grabY: number, row: number): { progress: number; grabY: number };
   render(progress: number, grab: CurlGrab, rtl: boolean): void;
   animateSettle?(options: PageSlideSettleOptions): Animation | null;
   /** Cancel active work and release prepared surfaces, captures, and animation resources. */
@@ -138,8 +140,11 @@ interface TurnRenderer {
 
 interface DragSession {
   startedAt: number;
+  /** How far the finger has moved, in page widths. */
   progress: number;
   grabY: number;
+  /** Where down the page the finger took it, 0 to 1. */
+  row: number;
 }
 
 interface CaptureRect {
@@ -196,7 +201,11 @@ interface ActiveTurn {
   deferredNavigation: boolean;
   /** Page columns in the captured bitmap (2 = one leaf hinged at the spine). */
   columns: number;
-  /** In-flight capture of the incoming column for the leaf's back, if any. */
+  /**
+   * In-flight capture of the incoming column for the leaf's back, if any. The
+   * native cover lies over that column until it settles, so a leaf that plays
+   * out sooner would be cut at the spine. It never rejects.
+   */
   incoming: Promise<void> | null;
   progress: number;
   grabY: number;
@@ -215,9 +224,6 @@ const waitForPaint = () =>
   new Promise<void>((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
   });
-// A programmatic two-column turn gives the incoming column this long to
-// arrive before the leaf's back would show; a slow capture must not stall it.
-const INCOMING_WAIT_MS = 120;
 const easeOutCubic = (t: number) => 1 - (1 - t) ** 3;
 const RELEASE_SETTLE_CONFIG = {
   // Keep a visible momentum lift without compressing a half-page tail into
@@ -473,12 +479,7 @@ export class CapturedPageTurn {
           return false;
         }
         try {
-          if (active.incoming) {
-            await Promise.race([
-              active.incoming,
-              new Promise<void>((resolve) => setTimeout(resolve, INCOMING_WAIT_MS)),
-            ]);
-          }
+          await active.incoming;
           await this.#playTo(active, 1);
           await this.#commitDeferredNavigation(active);
           return true;
@@ -501,12 +502,14 @@ export class CapturedPageTurn {
    * Finger-tracked turn: captures, navigates instantly under the overlay,
    * then applies the latest `moveDrag` sample (including samples buffered
    * during capture). Resolves false when the turn could not start (no host
-   * element/rect).
+   * element/rect). `_origin` is how far the finger had gone when it took the
+   * page, in page widths, for a native scene that follows the finger itself.
    */
   async beginDrag(
     forward: boolean,
     rtl: boolean,
     style: CapturedTurnStyle = 'curl',
+    _origin = 0,
   ): Promise<boolean> {
     // A finger that lands while a programmatic capture is running belongs to
     // that navigation epoch. Do not queue a fresh captured turn behind it;
@@ -531,7 +534,12 @@ export class CapturedPageTurn {
     // touchend. Cancel that specific request before queueing the new one;
     // token matching keeps the synthesized cancellation on its own overlay.
     this.#cancelOpenDrag();
-    const session: DragSession = { progress: 0, grabY: 0.5, startedAt: performance.now() };
+    const session: DragSession = {
+      progress: 0,
+      grabY: 0.5,
+      row: 0.5,
+      startedAt: performance.now(),
+    };
     this.#dragSession = session;
     this.#busyDragSessions.add(session);
     const run = this.#pending.then(async () => {
@@ -571,11 +579,12 @@ export class CapturedPageTurn {
   }
 
   /** Scrub the turn from the finger. Safe to call while beginDrag is pending. */
-  moveDrag(progress: number, grabY: number) {
+  moveDrag(progress: number, grabY: number, row = 0.5) {
     const session = this.#dragSession;
     if (!session) return;
     session.progress = Math.min(1, Math.max(0, progress));
     session.grabY = grabY;
+    session.row = row;
     const active = this.#active;
     // A following drag can be queued while the previous overlay is settling.
     // Never paint the new gesture's sample onto that older page.
@@ -583,8 +592,6 @@ export class CapturedPageTurn {
     // WebView can deliver several forwarded touch samples between paints.
     // Buffer the latest pose and submit one mesh per display frame instead
     // of making the GPU draw every intermediate, already obsolete position.
-    active.progress = session.progress;
-    active.grabY = session.grabY;
     if (active.waitingForReturning || active.dragRaf) return;
     active.dragRaf = requestAnimationFrame(() => {
       active.dragRaf = 0;
@@ -631,6 +638,7 @@ export class CapturedPageTurn {
       try {
         this.#applyDragSession(active, session);
         if (commit) {
+          await active.incoming;
           await this.#playTo(active, 1, releaseVelocity);
           await this.#commitDeferredNavigation(active);
         } else {
@@ -653,6 +661,8 @@ export class CapturedPageTurn {
         }
       } finally {
         if (this.#active === active) this.#disposeActive();
+        // A cancelled leaf can still have its cover up, over the next turn.
+        await active.incoming;
         this.#busyDragSessions.delete(session);
       }
     });
@@ -1003,6 +1013,8 @@ export class CapturedPageTurn {
         check();
         active.renderer.setReturning?.(bitmap);
         active.waitingForReturning = false;
+        // Only now does the renderer know the sheet comes back.
+        if (active.dragSession) this.#follow(active, active.dragSession);
         this.#draw(active);
       } finally {
         bitmap.close();
@@ -1025,8 +1037,8 @@ export class CapturedPageTurn {
    * that column behind the old page, so the host first freezes the region's
    * on-screen pixels natively, the overlay is clipped to the leaf side to
    * expose the live column to the platform snapshot, and both are restored
-   * in order before the native cover comes down. The turn keeps animating
-   * throughout; the texture is swapped in as soon as it arrives.
+   * in order before the native cover comes down. The leaf keeps following a
+   * finger throughout, but only plays out once this is done.
    */
   async #captureIncoming(active: ActiveTurn, rect: CaptureRect) {
     const half = rect.width / 2;
@@ -1074,12 +1086,18 @@ export class CapturedPageTurn {
     }
   }
 
+  /** Pose the sheet for where the finger is. */
+  #follow(active: ActiveTurn, { progress, grabY, row }: DragSession) {
+    const pose = active.renderer.follow?.(progress, grabY, row) ?? { progress, grabY };
+    active.progress = pose.progress;
+    active.grabY = pose.grabY;
+  }
+
   /** Apply the newest buffered gesture pose to a newly ready surface. */
   #applyDragSession(active: ActiveTurn, session: DragSession) {
     cancelAnimationFrame(active.dragRaf);
     active.dragRaf = 0;
-    active.progress = session.progress;
-    active.grabY = session.grabY;
+    this.#follow(active, session);
     if (!active.waitingForReturning) {
       this.#draw(active);
     }

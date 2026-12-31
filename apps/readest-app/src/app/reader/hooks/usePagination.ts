@@ -17,7 +17,7 @@ import {
 } from '@/utils/keybinding';
 import { getCachedEinkRefreshSupported, refreshEinkScreen } from '@/utils/bridge';
 import { getReadingRulerMoveDirection } from '../utils/readingRuler';
-import { isPageOverflowing } from '../utils/pageOverflow';
+import { isPageOverflowing, panelRenderers } from '../utils/pageOverflow';
 import { isTurnTaken } from '../utils/readerTurn';
 import { isDragPastPanEdge } from '../utils/turnGestureArena';
 import { hasReaderControlsOverlay, subscribeReaderOverlays } from '../utils/readerOverlay';
@@ -57,7 +57,7 @@ const resolveTurnSide = (viewSettings: ViewSettings, forward: boolean): Paginati
 };
 
 const isPanningView = (view: FoliateView | null, viewSettings: ViewSettings | null | undefined) => {
-  if (!view || !viewSettings) return false;
+  if (!view || !viewSettings || panelRenderers.has(view.renderer)) return false;
   return (
     view.book.rendition?.layout === 'pre-paginated' &&
     (viewSettings.zoomLevel > 100 || viewSettings.zoomMode !== 'fit-page')
@@ -434,10 +434,10 @@ export const usePagination = (
         if (msg.data.type === 'iframe-single-click') {
           const viewElement = containerRef.current;
           if (viewElement) {
-            // The click's point in this window, as a click beside the page
+            // Where the click landed in this window, as a click beside the page
             // reports it, so both resolve through the same zones (#8116).
             const viewRect = viewElement.getBoundingClientRect();
-            const clientX: number = msg.data.windowX;
+            const clientX: number = msg.data.tappedX;
             // A page-filling image or table in a two-page spread fills only its
             // column, so the zones are measured on that column; the spread's
             // own center falls on the gutter (#6745).

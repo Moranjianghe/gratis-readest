@@ -1,5 +1,6 @@
 import clsx from 'clsx';
 import React, { useMemo, useRef } from 'react';
+import tinycolor from 'tinycolor2';
 import { MdEdit, MdDelete, MdContentCopy } from 'react-icons/md';
 import { PiBookmarkSimple, PiHighlighter, PiNotePencil, PiScribbleLoop } from 'react-icons/pi';
 
@@ -15,13 +16,14 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { useLongPress } from '@/hooks/useLongPress';
 import { eventDispatcher } from '@/utils/event';
+import { followHtmlLink } from '@/utils/htmlLinks';
 import { isCfiInLocation } from '@/utils/cfi';
 import { buildAnnotationUrl } from '@/utils/deeplink';
 import { buildAnnotationCopyMarkdown } from '@/utils/note';
 import { writeTextToClipboard } from '@/utils/clipboard';
 import { nextBooknoteStamp } from '@/utils/booknoteStamp';
 import { DEFAULT_NOTE_EXPORT_CONFIG } from '@/services/constants';
-import { removeBookNoteOverlays } from '../../utils/annotatorUtil';
+import { getHighlightColorHex, removeBookNoteOverlays } from '../../utils/annotatorUtil';
 import { parseNoteMarkdown } from '../../utils/noteMarkdown';
 import { useSaveBooknoteNoteText } from '../../hooks/useSaveBooknoteNoteText';
 import { useInlineTextEditor } from '../../hooks/useInlineTextEditor';
@@ -72,6 +74,8 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   const { text, cfi, note } = item;
   const kind = kindOf(item);
   const kindIconSize = useResponsiveSize(12);
+  const { isEink, isColorEink } = settings.globalViewSettings;
+  const markColor = isEink && isColorEink ? getHighlightColorHex(settings, item.color) : undefined;
   const isBookmark = item.type === 'bookmark';
   const saveBooknoteNoteText = useSaveBooknoteNoteText(bookKey);
   const saveBookmarkText = (draftText: string) => {
@@ -130,6 +134,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
       longPressedRef.current = false;
       return;
     }
+    if (followHtmlLink(event)) return;
     eventDispatcher.dispatch('navigate', { bookKey, cfi });
 
     onClick?.();
@@ -140,13 +145,12 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
     if (!bookKey) return;
     const config = getConfig(bookKey);
     if (!config) return;
-    const { booknotes = [] } = config;
-    booknotes.forEach((item) => {
-      if (item.id === note.id) {
-        item.deletedAt = nextBooknoteStamp(item);
-        const views = getViewsById(bookKey.split('-')[0]!);
-        views.forEach((view) => removeBookNoteOverlays(view, item));
-      }
+    // As a new object: a drawing's page and file compare it with the one they hold.
+    const booknotes = (config.booknotes ?? []).map((item) => {
+      if (item.id !== note.id) return item;
+      const views = getViewsById(bookKey.split('-')[0]!);
+      views.forEach((view) => removeBookNoteOverlays(view, item));
+      return { ...item, deletedAt: nextBooknoteStamp(item) };
     });
     const updatedConfig = updateBooknotes(bookKey, booknotes);
     if (updatedConfig) {
@@ -301,7 +305,18 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
           <span
             role='img'
             aria-label={_(kind.label)}
-            className='bg-base-content/10 text-base-content/60 flex h-5 w-5 shrink-0 items-center justify-center rounded-full'
+            className={clsx(
+              'flex h-5 w-5 shrink-0 items-center justify-center rounded-full',
+              !markColor && 'eink-inverted bg-base-content/10 text-base-content/60',
+            )}
+            style={
+              markColor
+                ? {
+                    backgroundColor: markColor,
+                    color: tinycolor.mostReadable(markColor, ['#000', '#fff']).toHexString(),
+                  }
+                : undefined
+            }
           >
             <kind.Icon size={kindIconSize} aria-hidden='true' />
           </span>

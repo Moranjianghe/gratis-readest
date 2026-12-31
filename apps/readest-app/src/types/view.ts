@@ -28,7 +28,10 @@ export interface Renderer extends HTMLElement {
   page: number; // section page index (0-based)
   pages: number; // section page count
   atStart: boolean;
+  // Nothing comes after this. The page after the last one (`end-page`) counts.
   atEnd: boolean;
+  // The last page of the book is on screen, or the page after it.
+  atLastPage: boolean;
   containerPosition: number;
   getPageTurnKey?: (delta?: number) => string | null;
   /** Retained fixed-layout views: prepare, scrub and settle without snapshots. */
@@ -64,6 +67,8 @@ export interface Renderer extends HTMLElement {
   // `discrete`: a tap or key, which may turn again once the last turn's page is shown
   next: (distance?: number, options?: { discrete?: boolean }) => Promise<void>;
   prev: (distance?: number, options?: { discrete?: boolean }) => Promise<void>;
+  // Fixed layout: turns a two-page view by one page
+  turnOnePage?: (forward: boolean) => Promise<void>;
   nextSection?: () => Promise<void>;
   prevSection?: () => Promise<void>;
   render?: () => Promise<void>;

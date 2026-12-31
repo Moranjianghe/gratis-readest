@@ -24,4 +24,8 @@ Gratis Readest 是一个基于 [Readest 上游项目](https://github.com/readest
 - [分支同步流程](docs/branch-sync.md)
 - [上游贡献指南](CONTRIBUTING.md)
 
+## 第三方署名
+
+上游新增的设备端语音使用 [NeuTTS](https://github.com/neuphonic/neutts)（Neuphonic），采用 [NeuTTS Open License 1.1](https://cdn.readest.com/neutts/2.0.1/LICENSE)。桌面和手机版仅在阅读器请求时下载语音，并同时取得许可证、引擎第三方通知和录音署名；Android 和 iOS 版只有运行 `scripts/fetch-neutts-android.sh` 或 `scripts/fetch-neutts-ios.sh` 的建置才包含该引擎，未包含引擎的建置不提供这些语音。
+
 本项目采用 [AGPL-3.0](LICENSE) 许可证。

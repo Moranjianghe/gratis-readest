@@ -40,6 +40,8 @@ const hoisted = vi.hoisted(() => ({
   setSelectionSuppressed: vi.fn(async (_req: { target: string; suppressed: boolean }) => {}),
   markXRayNames: vi.fn(),
   xrayNameAt: vi.fn((): Range | null => null),
+  loadedFonts: [] as object[],
+  loadUsedFonts: vi.fn(async (..._args: unknown[]) => {}),
 }));
 
 vi.mock('foliate-js/footnotes.js', () => {
@@ -86,6 +88,8 @@ vi.mock('@/services/xray/xrayService', async () => {
     useXRayStore: create(() => ({ revision: 0 })),
     isXRayAvailable: () => true,
     useXRaySpoilerFree: () => true,
+    isXRaySpoilerFree: () => true,
+    forgetShelfXRay: vi.fn(),
     getBookXRay: async () => ({ entities: [{ name: 'Alice', aliases: ['Miss Alice'] }] }),
   };
 });
@@ -125,6 +129,7 @@ vi.mock('@/store/readerStore', () => ({
       defaultFontSize: 22,
       lineHeight: 1.8,
       fontWeight: 300,
+      textThickness: 4,
       wordLensEnabled: hoisted.wordLensEnabled,
     }),
   }),
@@ -139,7 +144,10 @@ vi.mock('@/store/themeStore', () => ({
 }));
 
 vi.mock('@/store/customFontStore', () => ({
-  useCustomFontStore: () => ({ getLoadedFonts: () => [] }),
+  useCustomFontStore: () => ({
+    getLoadedFonts: () => hoisted.loadedFonts,
+    loadUsedFonts: hoisted.loadUsedFonts,
+  }),
 }));
 
 vi.mock('@/utils/style', () => ({
@@ -149,6 +157,7 @@ vi.mock('@/utils/style', () => ({
   getBaseFontSize: () => 22,
   getFootnoteStyles: () => '',
   getStyles: () => '',
+  getTextStrokeWidth: (textThickness: number) => `${textThickness / 200}em`,
   getThemeCode: () => ({ bg: '#fff', fg: '#000', primary: '#000', palette: {} }),
 }));
 
@@ -300,6 +309,35 @@ describe('FootnotePopup link hit area', () => {
     });
 
     expect(hoisted.applyLinkHitArea).toHaveBeenCalledWith(doc);
+  });
+});
+
+describe('FootnotePopup fonts', () => {
+  it('shows a note in an imported font that only the note names', async ({ onTestFinished }) => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      hoisted.loadedFonts = [];
+    });
+    const { mountCustomFont } = await import('@/styles/fonts');
+    const font = { id: 'note', name: 'Note', path: 'Note.ttf' };
+    hoisted.loadUsedFonts.mockImplementationOnce(async () => {
+      hoisted.loadedFonts = [font];
+    });
+    await renderPopup();
+    const view = await openFootnotePopup();
+    const doc = document.implementation.createHTMLDocument();
+    await act(async () => {
+      view.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 3 } }));
+    });
+    expect(hoisted.loadUsedFonts.mock.calls[0]![2]).toBe(doc);
+    expect(mountCustomFont).toHaveBeenCalledExactlyOnceWith(doc, font);
   });
 });
 
@@ -811,6 +849,8 @@ describe('FootnotePopup jump to location', () => {
     expect(note.style.fontSize).toBe('22px');
     expect(note.style.lineHeight).toBe('1.8');
     expect(note.style.fontWeight).toBe('300');
+    expect(note.style.webkitTextStrokeWidth).toBe('0.02em');
+    expect(note.style.paintOrder).toBe('stroke');
   });
 
   // #6390: the soft keyboard the note editor raises fires a window resize on

@@ -6,6 +6,7 @@ import {
   LiaCloudDownloadAltSolid,
   LiaHeadphonesSolid,
   LiaInfoCircleSolid,
+  LiaSyncAltSolid,
 } from 'react-icons/lia';
 
 import { Book } from '@/types/book';
@@ -20,6 +21,7 @@ import { navigateToLogin } from '@/utils/nav';
 import { isReadestCloudStorageActive } from '@/services/sync/cloudSyncProvider';
 import { isFeedBook } from '@/services/rss/feedBookUrl';
 import { isBookOrbitSyncedBook } from '@/services/bookorbit/librarySync';
+import { isShelfEntryHash } from '@/services/opds/types';
 import { isAbsEbook, isAudiobook } from '@/utils/audiobook';
 import { formatAuthors, formatDescription, formatSeries, printedNumber } from '@/utils/book';
 import { splitDuration } from '@/utils/time';
@@ -118,18 +120,25 @@ const BookItem: React.FC<BookItemProps> = ({
   // uploadedAt/downloadedAt set, so without this check the action would render
   // forever and Upload would always fail.
   const isCloudOnly = isBookOrbitSyncedBook(book) || !!book.uploadedAt;
+  const hasUpdate = !!book.downloadedAt && !!book.metadata?.bookOrbitUpdate;
   const hasCloudAction =
     !isTransferring &&
     !isFeedBook(book) &&
     !isAudiobook(book) &&
     (isBookOrbitSyncedBook(book)
-      ? !book.downloadedAt
+      ? !book.downloadedAt || hasUpdate
       : (!book.uploadedAt && isReadestCloudStorageActive(settings)) ||
         (!!book.uploadedAt && !book.downloadedAt));
+  const cloudAction = hasUpdate
+    ? { label: _('Update Book'), state: _('Update Available'), Icon: LiaSyncAltSolid }
+    : isCloudOnly
+      ? { label: _('Download Book'), state: _('Only in the cloud'), Icon: LiaCloudDownloadAltSolid }
+      : { label: _('Upload Book'), state: _('Only on this device'), Icon: LiaCloudUploadAltSolid };
 
   const handleCloudAction = () => {
-    if (isBookOrbitSyncedBook(book)) {
-      if (!book.downloadedAt) handleBookDownload(book, { queued: false });
+    // Neither comes from Readest Cloud, which takes an account.
+    if (isBookOrbitSyncedBook(book) || isShelfEntryHash(book.hash)) {
+      handleBookDownload(book, { queued: false });
       return;
     }
     if (!user) {
@@ -252,18 +261,14 @@ const BookItem: React.FC<BookItemProps> = ({
               // cover to open the book. An Audiobookshelf ebook streams from its
               // server, so it is never only on this device.
               <button
-                aria-label={isCloudOnly ? _('Download Book') : _('Upload Book')}
-                title={isCloudOnly ? _('Only in the cloud') : _('Only on this device')}
+                aria-label={cloudAction.label}
+                title={cloudAction.state}
                 className='absolute bottom-0 end-0 flex size-11 max-w-1/2 items-end justify-end p-1 sm:hidden'
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={handleCloudAction}
               >
                 <span className='book-cloud-badge eink-bordered bg-base-100/90 text-base-content flex size-5 shrink-0 items-center justify-center rounded-full shadow-sm'>
-                  {isCloudOnly ? (
-                    <LiaCloudDownloadAltSolid className='size-3.5' />
-                  ) : (
-                    <LiaCloudUploadAltSolid className='size-3.5' />
-                  )}
+                  <cloudAction.Icon className='size-3.5' />
                 </span>
               </button>
             )}
@@ -445,7 +450,8 @@ const BookItem: React.FC<BookItemProps> = ({
               )}
               {hasCloudAction && (
                 <button
-                  aria-label={isCloudOnly ? _('Download Book') : _('Upload Book')}
+                  aria-label={cloudAction.label}
+                  title={hasUpdate ? cloudAction.state : undefined}
                   className={clsx(
                     'show-cloud-button touch-target [.show-detail-button+&]:ms-(--action-gap)',
                     mode === 'grid' && 'max-sm:hidden',
@@ -453,11 +459,7 @@ const BookItem: React.FC<BookItemProps> = ({
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={handleCloudAction}
                 >
-                  {isCloudOnly ? (
-                    <LiaCloudDownloadAltSolid size={iconSize15} />
-                  ) : (
-                    <LiaCloudUploadAltSolid size={iconSize15} />
-                  )}
+                  <cloudAction.Icon size={iconSize15} />
                 </button>
               )}
             </div>

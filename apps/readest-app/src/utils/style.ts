@@ -242,6 +242,36 @@ const getFontStyles = (
   return fontStyles;
 };
 
+/** The stroke that Extra Thickness draws around text; 10 is about as heavy as bold. */
+export const getTextStrokeWidth = (textThickness: number) => `${textThickness / 200}em`;
+
+// A book's drawings and outlined text, where text inherits a stroke under its glyphs.
+const defaultPaintOrder = `:where(svg:not([paint-order]), [style*='text-stroke']:not([style*='paint-order'])) {
+    paint-order: normal;
+  }`;
+
+/**
+ * Extra Thickness (#9014): a stroke in the text's own color, so a font with one
+ * weight gets thicker too, and without moving a line. It is inherited, which
+ * leaves text the book outlines itself alone. Furigana would inherit the width
+ * meant for the text under it, and gets one for its own size.
+ *
+ * The stroke goes under the glyphs. Over them, WebKit draws both without the
+ * font smoothing of macOS, and the first steps came out thinner than none. A
+ * book's drawings and outlined text would lose half their outline that way, and
+ * keep their own order: here, and in transformStylesheet for its style sheets.
+ */
+export const getTextThicknessStyles = (root: string, textThickness?: number) =>
+  textThickness
+    ? `
+    ${root}, ${root} rt {
+      -webkit-text-stroke-width: ${getTextStrokeWidth(textThickness)};
+      paint-order: stroke;
+    }
+    :where(${root}) ${defaultPaintOrder}
+  `
+    : '';
+
 /** True for #fff, #f5f5f5, rgb(255,…), etc. Used when rewriting EPUB CSS in dark mode. */
 const isLightCssColor = (value: string): boolean => {
   const v = value.trim().toLowerCase();
@@ -337,10 +367,14 @@ const getDialogueHighlightStyles = (viewSettings: ViewSettings, themeCode: Theme
     viewSettings.dialogueHighlightCustomTextColor && viewSettings.dialogueHighlightTextColor
       ? `\n    color: ${viewSettings.dialogueHighlightTextColor} !important;`
       : '';
-  // A thin outline works even when the font has only regular/bold faces.
+  // A thin outline works even when the font has only regular/bold faces. It goes
+  // under the glyphs: over them, WebKit on a Mac draws the text lighter.
+  const stroke = viewSettings.textThickness
+    ? `calc(${getTextStrokeWidth(viewSettings.textThickness)} + 0.2px)`
+    : '0.2px';
   const weight =
     viewSettings.dialogueHighlightWeight === 'slightly-heavier'
-      ? '\n    -webkit-text-stroke: 0.2px currentColor !important;'
+      ? `\n    -webkit-text-stroke: ${stroke} currentColor !important;\n    paint-order: stroke !important;`
       : viewSettings.dialogueHighlightWeight === 'bold'
         ? '\n    font-weight: bold !important;'
         : '';
@@ -377,7 +411,10 @@ const getDialogueHighlightStyles = (viewSettings: ViewSettings, themeCode: Theme
   .readest-dialogue-block *, .readest-dialogue *${viewSettings.dialogueHighlightItalic ? ', :is(i, em) *' : ''} {
     font-weight: bold !important;
   }`
-      : ''
+      : viewSettings.dialogueHighlightWeight === 'slightly-heavier'
+        ? `
+  :where(.readest-dialogue-block, .readest-dialogue${viewSettings.dialogueHighlightItalic ? ', i, em' : ''}) ${defaultPaintOrder}`
+        : ''
   }
 `;
 };
@@ -479,7 +516,7 @@ const getColorStyles = (
         : ''
     }
     a:any-link {
-      ${overrideColor ? `color: ${primary} !important;${overrideBookTextColor ? ` --override-text-color: ${primary};` : ''}` : isDarkMode ? `color: lightblue;` : ''}
+      ${overrideColor ? `color: ${primary} !important;${overrideBookTextColor ? ` --override-text-color: ${primary};` : ''}` : isDarkMode ? `color: ${primary};` : ''}
     }${
       overrideColor
         ? `
@@ -1042,6 +1079,7 @@ const getParagraphLayoutStyles = (
     ${!vertical ? `margin-left: unset ${overrideLayout ? '!important' : ''};` : ''}
     ${!vertical ? `margin-right: unset ${overrideLayout ? '!important' : ''};` : ''}
   }
+  ${!vertical && overrideLayout ? 'blockquote.main-text { margin-inline: 0 !important; }' : ''}
   div${verticalBook ? `:where(:not(:has(*:not(${inlineSelector}))))` : ''} {
     ${vertical && overrideLayout ? `margin-left: ${paragraphMargin}em !important;` : ''}
     ${vertical && overrideLayout ? `margin-right: ${paragraphMargin}em !important;` : ''}
@@ -1450,6 +1488,7 @@ export const getStyles = (
     viewSettings.ignorePublisherFonts ?? [],
     viewSettings.fallbackFonts,
   );
+  const textThicknessStyles = getTextThicknessStyles('body', viewSettings.textThickness);
   // Inline `@font-face` rules for the caller-supplied custom fonts so
   // they ship to the iframe synchronously with the rest of the
   // stylesheet. Paginator injects this CSS into the iframe `<style>`
@@ -1481,7 +1520,7 @@ export const getStyles = (
   // the footnote aside's border show as a stray horizontal line (#4438). Keep it
   // ahead of the inlined custom `@font-face` rules.
   const epubNamespace = `@namespace epub "http://www.idpf.org/2007/ops";`;
-  return `${epubNamespace}\n${customFontFaces}\n${pageLayoutStyles}\n${paragraphLayoutStyles}\n${cjkLineFlowStyles}\n${fontStyles}\n${colorStyles}\n${dialogueStyles}\n${translationStyles}\n${warichuStyles}\n${rubyStyles}\n${userStylesheet}`;
+  return `${epubNamespace}\n${customFontFaces}\n${pageLayoutStyles}\n${paragraphLayoutStyles}\n${cjkLineFlowStyles}\n${fontStyles}${textThicknessStyles}\n${colorStyles}\n${dialogueStyles}\n${translationStyles}\n${warichuStyles}\n${rubyStyles}\n${userStylesheet}`;
 };
 
 // Build a CSS chunk of `@font-face` rules for the given user custom
@@ -1756,6 +1795,19 @@ export const transformStylesheet = (
     }
     return match;
   });
+
+  // Extra Thickness has the text inherit a stroke under its glyphs (#9014). Text
+  // that the book outlines keeps the default order, unless the book sets one.
+  // Only where a declaration starts, not in a condition, a string or a comment.
+  css = css.replace(/[^{}]+/g, (block) =>
+    block.includes('paint-order')
+      ? block
+      : block.replace(
+          /((?:^|;)(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*)(-webkit-text-stroke(?:-width)?\s*:)|\/\*(?:[^*]|\*(?!\/))*\*\/|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'/g,
+          (match, start, declaration) =>
+            declaration ? `${start}paint-order: normal; ${declaration}` : match,
+        ),
+  );
 
   // Clip nowrapped elements along the line, so a long line can't spill past
   // the column. The other axis stays visible: clipping it cut off whatever
@@ -2172,6 +2224,30 @@ export const applyNamespacedAttributes = (document: Document) => {
         element.setAttributeNS(uri, name, element.getAttribute(name)!);
       }
     }
+  }
+};
+
+/**
+ * Marks the blockquotes that hold a section's own text, for Override Book
+ * Layout: some converted books wrap every paragraph in one (#9812). They are of
+ * a kind (class and style) that holds more than half of the section's text. An
+ * indent that less text has, like a quotation's, means something and stays, and
+ * so does one on a page of little text, like an epigraph's.
+ */
+export const applyMainTextMark = ({ body }: Document) => {
+  const textLength = (el: Element | null) => el?.textContent?.replace(/\s+/g, ' ').length ?? 0;
+  const total = textLength(body);
+  if (total < 500) return;
+  const kinds = new Map<string, { quotes: Element[]; length: number }>();
+  for (const quote of body.querySelectorAll('blockquote:not(blockquote blockquote)')) {
+    const key = `${quote.getAttribute('class')}|${quote.getAttribute('style')}`;
+    const kind = kinds.get(key) ?? { quotes: [], length: 0 };
+    kind.quotes.push(quote);
+    kind.length += textLength(quote);
+    kinds.set(key, kind);
+  }
+  for (const { quotes, length } of kinds.values()) {
+    if (length > total / 2) quotes.forEach((quote) => quote.classList.add('main-text'));
   }
 };
 
