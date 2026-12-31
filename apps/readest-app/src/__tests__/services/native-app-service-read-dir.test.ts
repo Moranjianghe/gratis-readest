@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { beforeEach, expect, test, vi } from 'vitest';
+import { DATA_SUBDIR } from '@/services/constants';
 
 const { invoke, readDir, stat } = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -71,7 +72,7 @@ test('follows links only when asked, and says where they lead', async () => {
 test('lists the root of a base directory', async () => {
   invoke.mockResolvedValue([
     {
-      path: '/app/Library/Application Support/com.bilingify.readest/Readest/Books/h1/cover.png',
+      path: `/app/Library/Application Support/com.bilingify.readest/${DATA_SUBDIR}/Books/h1/cover.png`,
       size: 7,
     },
   ]);

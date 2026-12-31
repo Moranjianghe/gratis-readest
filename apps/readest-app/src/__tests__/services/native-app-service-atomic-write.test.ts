@@ -77,7 +77,7 @@ describe('nativeFileSystem.writeFile with atomic', () => {
     ]);
     // Only the folder itself: those above are missing when a drive is unplugged.
     expect(mkdirMock.mock.calls).toEqual([
-      ['Readest/Books/hash', { baseDir: 14, recursive: false }],
+      [`${DATA_SUBDIR}/Books/hash`, { baseDir: 14, recursive: false }],
     ]);
   });
 
